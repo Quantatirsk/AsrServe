@@ -341,3 +341,55 @@ def test_ascend_torch_ops_padding_and_rms_norm_equivalence() -> None:
     unpadded_out = default_encoder_attention(q, k, v, scale, pad_head_to=None)
     assert padded_out.shape == (1, 8, 19, 160)
     assert torch.allclose(padded_out.float(), unpadded_out.float(), atol=1e-2, rtol=1e-2)
+
+
+def test_multi_worker_vllm_backend_load_balances_across_dual_910b_replicas() -> None:
+    """Verify comma-separated VLLM_URL probes all 4 workers and spreads clips across cards 6 & 7."""
+    seen_hosts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        seen_hosts.append(request.url.host)
+        return httpx.Response(
+            200, json={"text": f"from:{request.url.host}", "finish_reason": "eos"}
+        )
+
+    urls = (
+        "http://cohere-ascend-6a:8000,"
+        "http://cohere-ascend-6b:8000,"
+        "http://cohere-ascend-7a:8000,"
+        "http://cohere-ascend-7b:8000"
+    )
+    settings = Settings(backend="vllm", vllm_url=urls, vllm_max_concurrency=64)
+    assert settings.vllm_max_concurrency == 64
+
+    async def scenario() -> None:
+        backend = VllmBackend(urls, transport=httpx.MockTransport(handler), max_concurrency=64)
+        try:
+            await backend.start()
+            # start() must probe every replica (4/4)
+            assert set(seen_hosts) == {
+                "cohere-ascend-6a",
+                "cohere-ascend-6b",
+                "cohere-ascend-7a",
+                "cohere-ascend-7b",
+            }
+            seen_hosts.clear()
+            assert await backend.healthy() is True
+
+            clips = [Clip(i, 0, 1600, np.zeros(1600, dtype=np.float32), "zh") for i in range(1, 9)]
+            hyps = await backend.decode_batch(clips)
+            assert [h.id for h in hyps] == list(range(1, 9))
+            # 8 concurrent clips distributed evenly across all 4 replicas (2 per replica)
+            for host in (
+                "cohere-ascend-6a",
+                "cohere-ascend-6b",
+                "cohere-ascend-7a",
+                "cohere-ascend-7b",
+            ):
+                assert seen_hosts.count(host) == 2
+        finally:
+            await backend.close()
+
+    asyncio.run(scenario())

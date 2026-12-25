@@ -25,7 +25,11 @@ def make_backend(settings: Settings) -> Backend:
         return MlxBackend()
     from app.backends.vllm_http import VllmBackend
 
-    return VllmBackend(settings.vllm_url, settings.vllm_api_key)
+    return VllmBackend(
+        settings.vllm_url,
+        settings.vllm_api_key,
+        max_concurrency=settings.vllm_max_concurrency,
+    )
 
 
 def create_app(settings: Settings | None = None, *, backend: Backend | None = None) -> FastAPI:
@@ -35,10 +39,15 @@ def create_app(settings: Settings | None = None, *, backend: Backend | None = No
     @asynccontextmanager
     async def lifespan(api: FastAPI):
         model = backend if backend is not None else make_backend(settings)
-        scheduler = Scheduler(model, workers=1 if local else 8, interruptible=not local)
+        scheduler = Scheduler(
+            model,
+            workers=1 if local else settings.scheduler_workers,
+            capacity=32 if local else settings.scheduler_capacity,
+            interruptible=not local,
+        )
         api.state.scheduler = scheduler
-        api.state.file_slots = asyncio.Semaphore(2 if local else 4)
-        api.state.stream_slots = asyncio.Semaphore(1 if local else 4)
+        api.state.file_slots = asyncio.Semaphore(2 if local else settings.file_slots)
+        api.state.stream_slots = asyncio.Semaphore(1 if local else settings.stream_slots)
         try:
             await model.start()
             scheduler.start()

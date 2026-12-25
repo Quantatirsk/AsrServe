@@ -1,59 +1,97 @@
 name: asrserve-v2-ascend
 
+# Dedicated 2-card Huawei Ascend 910B (aarch64) high-utilization deployment on NPU 6 & NPU 7.
+# Runs 2 independent worker replicas per card (4 total replicas) to overlap CPU Mel/HTTP I/O
+# with NPU AICore compute while keeping HBM usage safe (~17-20 GiB/card, fits 32 GB & 64 GB 910B).
+# On 64 GB 910B2/B3 cards you can optionally add a 3rd replica per card (6c / 7c) and append them
+# to api.environment.VLLM_URL to push HBM to ~28 GiB/card.
+
+x-ascend-worker: &ascend-worker
+  platform: linux/arm64
+  build:
+    context: .
+    dockerfile: Dockerfile.ascend
+    args:
+      VLLM_ASCEND_IMAGE: "${VLLM_ASCEND_IMAGE:-quay.io/ascend/vllm-ascend:v0.30.0.post2@sha256:8be1ea4d2f0774a003aae5925a9b7a41af53e8df630e3791214c6cd41c4ab838}"
+  image: asrserve-v2-ascend-worker:local
+  init: true
+  restart: unless-stopped
+  shm_size: "${ASCEND_SHM_SIZE:-8gb}"
+  stop_grace_period: 60s
+  environment: &ascend-worker-env
+    WORKER_ACCELERATOR: ascend
+    WORKER_HOST: 0.0.0.0
+    WORKER_PORT: "8000"
+    WORKER_MAX_BATCH_SIZE: "${WORKER_MAX_BATCH_SIZE:-16}"
+    WORKER_BATCH_WINDOW_MS: "${WORKER_BATCH_WINDOW_MS:-10.0}"
+    WORKER_MAX_QUEUE: "${WORKER_MAX_QUEUE:-128}"
+    VLLM_API_KEY: "${VLLM_API_KEY:-}"
+    # Inside each container only ONE physical /dev/davinciN is mounted, so CANN indexes it as 0.
+    ASCEND_RT_VISIBLE_DEVICES: "0"
+    ASCEND_DEVICE: "npu:0"
+    ASCEND_REQUIRE_AARCH64: "1"
+    ASCEND_LAUNCH_BLOCKING: "0"
+    TASK_QUEUE_ENABLE: "${TASK_QUEUE_ENABLE:-2}"
+    PYTORCH_NPU_ALLOC_CONF: "${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True,max_split_size_mb:256}"
+    HCCL_OP_EXPANSION_MODE: "AIV"
+    CPU_AFFINITY_CONF: "1"
+    OMP_NUM_THREADS: "${OMP_NUM_THREADS:-4}"
+    OPENBLAS_NUM_THREADS: "${OPENBLAS_NUM_THREADS:-4}"
+    COHERE_MODEL_DIR: /app/models/e7a14c47621a0b2f905fe22e42f601ac0e218201
+  volumes:
+    - ./models:/app/models:ro
+    - /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro
+    - /usr/local/dcmi:/usr/local/dcmi:ro
+    - /usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro
+  healthcheck:
+    test:
+      [
+        "CMD",
+        "python3",
+        "-c",
+        "import sys, urllib.request; opener = urllib.request.build_opener(urllib.request.ProxyHandler({})); resp = opener.open('http://127.0.0.1:8000/health', timeout=4); sys.exit(0 if resp.status == 200 else 1)",
+      ]
+    interval: 15s
+    timeout: 5s
+    retries: 16
+    start_period: 240s
+
 services:
-  cohere-ascend:
-    platform: linux/arm64
-    build:
-      context: .
-      dockerfile: Dockerfile.ascend
-      args:
-        VLLM_ASCEND_IMAGE: "${VLLM_ASCEND_IMAGE:-quay.io/ascend/vllm-ascend:v0.30.0.post2@sha256:8be1ea4d2f0774a003aae5925a9b7a41af53e8df630e3791214c6cd41c4ab838}"
-    image: asrserve-v2-ascend-worker:local
-    init: true
-    restart: unless-stopped
-    shm_size: "${ASCEND_SHM_SIZE:-4gb}"
-    stop_grace_period: 60s
-    environment:
-      WORKER_ACCELERATOR: ascend
-      WORKER_HOST: 0.0.0.0
-      WORKER_PORT: "8000"
-      WORKER_MAX_BATCH_SIZE: "${WORKER_MAX_BATCH_SIZE:-8}"
-      WORKER_BATCH_WINDOW_MS: "${WORKER_BATCH_WINDOW_MS:-8.0}"
-      WORKER_MAX_QUEUE: "${WORKER_MAX_QUEUE:-64}"
-      VLLM_API_KEY: "${VLLM_API_KEY:-}"
-      ASCEND_NPU: "${ASCEND_NPU:-0}"
-      ASCEND_DEVICE: "npu:0"
-      ASCEND_RT_VISIBLE_DEVICES: "${ASCEND_NPU:-0}"
-      ASCEND_REQUIRE_AARCH64: "1"
-      PYTORCH_NPU_ALLOC_CONF: "${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True}"
-      TASK_QUEUE_ENABLE: "${TASK_QUEUE_ENABLE:-1}"
-      HCCL_OP_EXPANSION_MODE: "${HCCL_OP_EXPANSION_MODE:-AIV}"
-      OMP_NUM_THREADS: "${OMP_NUM_THREADS:-4}"
-      OPENBLAS_NUM_THREADS: "${OPENBLAS_NUM_THREADS:-4}"
-      COHERE_MODEL_DIR: /app/models/e7a14c47621a0b2f905fe22e42f601ac0e218201
+  # --- NPU Card 6 (2 dedicated replicas) ---
+  cohere-ascend-6a:
+    <<: *ascend-worker
     devices:
-      - "/dev/davinci${ASCEND_NPU:-0}:/dev/davinci0"
+      - "/dev/davinci${ASCEND_NPU_A:-6}:/dev/davinci${ASCEND_NPU_A:-6}"
       - /dev/davinci_manager
       - /dev/devmm_svm
       - /dev/hisi_hdc
-    volumes:
-      - ./models:/app/models:ro
-      - /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro
-      - /usr/local/dcmi:/usr/local/dcmi:ro
-      - /usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro
-    healthcheck:
-      test:
-        [
-          "CMD",
-          "python3",
-          "-c",
-          "import sys, urllib.request; opener = urllib.request.build_opener(urllib.request.ProxyHandler({})); resp = opener.open('http://127.0.0.1:8000/health', timeout=4); sys.exit(0 if resp.status == 200 else 1)",
-        ]
-      interval: 15s
-      timeout: 5s
-      retries: 12
-      start_period: 180s
 
+  cohere-ascend-6b:
+    <<: *ascend-worker
+    devices:
+      - "/dev/davinci${ASCEND_NPU_A:-6}:/dev/davinci${ASCEND_NPU_A:-6}"
+      - /dev/davinci_manager
+      - /dev/devmm_svm
+      - /dev/hisi_hdc
+
+  # --- NPU Card 7 (2 dedicated replicas) ---
+  cohere-ascend-7a:
+    <<: *ascend-worker
+    devices:
+      - "/dev/davinci${ASCEND_NPU_B:-7}:/dev/davinci${ASCEND_NPU_B:-7}"
+      - /dev/davinci_manager
+      - /dev/devmm_svm
+      - /dev/hisi_hdc
+
+  cohere-ascend-7b:
+    <<: *ascend-worker
+    devices:
+      - "/dev/davinci${ASCEND_NPU_B:-7}:/dev/davinci${ASCEND_NPU_B:-7}"
+      - /dev/davinci_manager
+      - /dev/devmm_svm
+      - /dev/hisi_hdc
+
+  # --- Hardware-agnostic FastAPI Gateway (load-balanced across all 4 workers on NPU 6 & 7) ---
   api:
     platform: linux/arm64
     build:
@@ -64,14 +102,25 @@ services:
     restart: unless-stopped
     stop_grace_period: 30s
     ports:
-      - "127.0.0.1:18003:18003"
+      - "${API_BIND_ADDR:-0.0.0.0}:${PORT:-18003}:18003"
     depends_on:
-      cohere-ascend:
+      cohere-ascend-6a:
+        condition: service_healthy
+      cohere-ascend-6b:
+        condition: service_healthy
+      cohere-ascend-7a:
+        condition: service_healthy
+      cohere-ascend-7b:
         condition: service_healthy
     environment:
       ASR_BACKEND: vllm
-      VLLM_URL: http://cohere-ascend:8000
+      VLLM_URL: "${VLLM_URL:-http://cohere-ascend-6a:8000,http://cohere-ascend-6b:8000,http://cohere-ascend-7a:8000,http://cohere-ascend-7b:8000}"
       VLLM_API_KEY: "${VLLM_API_KEY:-}"
+      VLLM_MAX_CONCURRENCY: "${VLLM_MAX_CONCURRENCY:-64}"
+      ASR_SCHEDULER_WORKERS: "${ASR_SCHEDULER_WORKERS:-32}"
+      ASR_SCHEDULER_CAPACITY: "${ASR_SCHEDULER_CAPACITY:-256}"
+      ASR_MAX_FILE_SLOTS: "${ASR_MAX_FILE_SLOTS:-32}"
+      ASR_MAX_STREAM_SLOTS: "${ASR_MAX_STREAM_SLOTS:-32}"
       HOST: 0.0.0.0
       PORT: "18003"
       API_KEY: "${API_KEY:-}"
