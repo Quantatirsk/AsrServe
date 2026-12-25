@@ -16,15 +16,19 @@ uv run --no-sync python start.py
 
 打开 [本地转写页](http://127.0.0.1:18003/realtime)，可以上传文件、使用麦克风、复制定稿、导出 TXT。模型准备可断点续传；第二次启动无需联网。不要把 1.x 的 `.env` 或权重复制过来。
 
-## Linux NVIDIA
+## Linux 昇腾 910B（`aarch64`）
+
+本分支（`feat/cohere-v2-ascend-910b`）基于 `refactor/cohere-v2` 基线适配华为昇腾 910B（`linux/arm64` 鲲鹏宿主机）。网关容器保持纯 Python + FFmpeg 零异构依赖，内部推理容器直接基于 CANN `torch_npu` 与 `safetensors` 运行原版 BF16 2B 权重（无需等待 `vllm-ascend` 合入 0.36 模型注册表，也不引入 `transformers` 依赖冲突）：
 
 ```bash
+python3 -m scripts.prepare_models --download-only
+./scripts/check_ascend_host.sh
 docker compose config --quiet
 docker compose up -d --build
-docker compose logs -f cohere-vllm api
+docker compose logs -f cohere-ascend api
 ```
 
-Compose 只发布 `127.0.0.1:18003`，模型容器不暴露宿主端口。需要 NVIDIA Container Toolkit。也可把网关指向已有的、使用 `cohere` 为服务名的私有 Cohere vLLM 实例。详见 [部署、鉴权和离线准备](docs/deployment.md)。
+Compose 只发布 `127.0.0.1:18003`，推理容器 `cohere-ascend` 不暴露宿主端口。详见 [昇腾 910B 部署说明](docs/deployment-ascend.md) 与 [通用部署说明](docs/deployment.md)。
 
 ## 文件转写
 

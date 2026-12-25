@@ -1,45 +1,46 @@
-name: asrserve-v2-dev
+name: asrserve-v2-ascend
 
 services:
-  cohere-vllm:
-    image: vllm/vllm-openai:cohere-asr-v2@sha256:e9017cae8e0c7ef40f68fe4dd811b355a327fb88bf5d0449b9e6d5f4b3480901
+  cohere-ascend:
+    platform: linux/arm64
+    build:
+      context: .
+      dockerfile: Dockerfile.ascend
+      args:
+        VLLM_ASCEND_IMAGE: "${VLLM_ASCEND_IMAGE:-quay.io/ascend/vllm-ascend:v0.30.0.post2@sha256:8be1ea4d2f0774a003aae5925a9b7a41af53e8df630e3791214c6cd41c4ab838}"
+    image: asrserve-v2-ascend-worker:local
     init: true
     restart: unless-stopped
-    shm_size: ${VLLM_SHM_SIZE:-4gb}
+    shm_size: "${ASCEND_SHM_SIZE:-4gb}"
     stop_grace_period: 60s
     environment:
-      VLLM_USE_V2_MODEL_RUNNER: "1"
-      VLLM_NO_USAGE_STATS: "1"
+      WORKER_ACCELERATOR: ascend
+      WORKER_HOST: 0.0.0.0
+      WORKER_PORT: "8000"
+      WORKER_MAX_BATCH_SIZE: "${WORKER_MAX_BATCH_SIZE:-8}"
+      WORKER_BATCH_WINDOW_MS: "${WORKER_BATCH_WINDOW_MS:-8.0}"
+      WORKER_MAX_QUEUE: "${WORKER_MAX_QUEUE:-64}"
       VLLM_API_KEY: "${VLLM_API_KEY:-}"
-      VLLM_MAX_AUDIO_PREPROCESS_WORKERS: "${VLLM_MAX_AUDIO_PREPROCESS_WORKERS:-3}"
-      HF_HOME: /root/.cache/huggingface
-      HF_HUB_DISABLE_PROGRESS_BARS: "1"
-      HF_HUB_OFFLINE: "${HF_HUB_OFFLINE:-0}"
-      HF_ENDPOINT: "${HF_ENDPOINT:-https://huggingface.co}"
-    command:
-      - CohereLabs/cohere-transcribe-2.0-vllm
-      - --revision
-      - faabecdb2427a8a7d2ea1715927cb8cf8caf4f25
-      - --served-model-name
-      - cohere
-      - --trust-remote-code
-      - --host
-      - 0.0.0.0
-      - --port
-      - "8000"
-      - --max-num-seqs
-      - "${VLLM_MAX_NUM_SEQS:-32}"
-      - --gpu-memory-utilization
-      - "${VLLM_GPU_MEMORY_UTILIZATION:-0.80}"
+      ASCEND_NPU: "${ASCEND_NPU:-0}"
+      ASCEND_DEVICE: "npu:0"
+      ASCEND_RT_VISIBLE_DEVICES: "${ASCEND_NPU:-0}"
+      ASCEND_REQUIRE_AARCH64: "1"
+      PYTORCH_NPU_ALLOC_CONF: "${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True}"
+      TASK_QUEUE_ENABLE: "${TASK_QUEUE_ENABLE:-1}"
+      HCCL_OP_EXPANSION_MODE: "${HCCL_OP_EXPANSION_MODE:-AIV}"
+      OMP_NUM_THREADS: "${OMP_NUM_THREADS:-4}"
+      OPENBLAS_NUM_THREADS: "${OPENBLAS_NUM_THREADS:-4}"
+      COHERE_MODEL_DIR: /app/models/e7a14c47621a0b2f905fe22e42f601ac0e218201
+    devices:
+      - "/dev/davinci${ASCEND_NPU:-0}:/dev/davinci0"
+      - /dev/davinci_manager
+      - /dev/devmm_svm
+      - /dev/hisi_hdc
     volumes:
-      - cohere_vllm_cache:/root/.cache/huggingface
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              device_ids: ["${ASR_GPU:-0}"]
-              capabilities: [gpu]
+      - ./models:/app/models:ro
+      - /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro
+      - /usr/local/dcmi:/usr/local/dcmi:ro
+      - /usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro
     healthcheck:
       test:
         [
@@ -50,25 +51,26 @@ services:
         ]
       interval: 15s
       timeout: 5s
-      retries: 20
-      start_period: 120s
+      retries: 12
+      start_period: 180s
 
   api:
+    platform: linux/arm64
     build:
       context: .
       dockerfile: Dockerfile
-    image: asrserve-v2-dev-api:local
+    image: asrserve-v2-ascend-api:local
     init: true
     restart: unless-stopped
     stop_grace_period: 30s
     ports:
       - "127.0.0.1:18003:18003"
     depends_on:
-      cohere-vllm:
+      cohere-ascend:
         condition: service_healthy
     environment:
       ASR_BACKEND: vllm
-      VLLM_URL: http://cohere-vllm:8000
+      VLLM_URL: http://cohere-ascend:8000
       VLLM_API_KEY: "${VLLM_API_KEY:-}"
       HOST: 0.0.0.0
       PORT: "18003"
@@ -85,6 +87,3 @@ services:
       timeout: 5s
       retries: 3
       start_period: 60s
-
-volumes:
-  cohere_vllm_cache:

@@ -1,0 +1,46 @@
+# Huawei Ascend 910B (linux/arm64 / aarch64) inference worker for Cohere Transcribe 2.0.
+# v0.30.0.post2: multi-arch (arm64 + amd64) release verified on quay.io (2026-12-08).
+ARG VLLM_ASCEND_IMAGE=quay.io/ascend/vllm-ascend:v0.30.0.post2@sha256:8be1ea4d2f0774a003aae5925a9b7a41af53e8df630e3791214c6cd41c4ab838
+FROM ${VLLM_ASCEND_IMAGE}
+
+USER root
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    WORKER_ACCELERATOR=ascend \
+    WORKER_HOST=0.0.0.0 \
+    WORKER_PORT=8000 \
+    ASCEND_DEVICE=npu:0 \
+    ASCEND_REQUIRE_AARCH64=1 \
+    PYTORCH_NPU_ALLOC_CONF=expandable_segments:True \
+    TASK_QUEUE_ENABLE=1 \
+    HCCL_OP_EXPANSION_MODE=AIV \
+    OMP_NUM_THREADS=4 \
+    OPENBLAS_NUM_THREADS=4 \
+    COHERE_MODEL_DIR=/app/models/e7a14c47621a0b2f905fe22e42f601ac0e218201
+
+# Preserve pre-installed CANN torch + torch_npu wheels; never overwrite them from PyPI.
+RUN python3 -m pip freeze --exclude-editable > /tmp/ascend-constraints.txt \
+    && (python3 -m pip check || true) | sort > /tmp/pip-check-before.txt \
+    && python3 -m pip install --no-cache-dir -c /tmp/ascend-constraints.txt \
+        fastapi uvicorn python-multipart safetensors numpy \
+    && (python3 -m pip check || true) | sort > /tmp/pip-check-after.txt \
+    && diff -u /tmp/pip-check-before.txt /tmp/pip-check-after.txt \
+    && rm -f /tmp/ascend-constraints.txt /tmp/pip-check-before.txt /tmp/pip-check-after.txt
+
+WORKDIR /app
+COPY app/__init__.py /app/app/__init__.py
+COPY app/backends/assets.py app/backends/protocol.py /app/app/backends/
+COPY vendor/cohere_mlx/LICENSE vendor/cohere_mlx/tokenizer.py /app/vendor/cohere_mlx/
+COPY worker /app/worker
+
+# Verify module imports against the CANN HAL stub (real NPU driver is mounted at runtime).
+RUN hal="$(find /usr/local/Ascend -name libascend_hal.so -print -quit 2>/dev/null || true)" \
+    && LD_LIBRARY_PATH="$(dirname "${hal:-.}"):${LD_LIBRARY_PATH:-}" \
+       python3 -B -c "import torch, torch_npu, worker.ascend, worker.cohere_torch, worker.server; print(torch.__version__)"
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=180s --retries=12 \
+    CMD ["python3", "-c", "import os, sys, urllib.request; port = os.environ.get('WORKER_PORT', '8000'); opener = urllib.request.build_opener(urllib.request.ProxyHandler({})); resp = opener.open(f'http://127.0.0.1:{port}/health', timeout=4); sys.exit(0 if resp.status == 200 else 1)"]
+
+CMD ["python3", "-m", "worker.server"]
