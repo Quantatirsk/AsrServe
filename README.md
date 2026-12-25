@@ -1,136 +1,70 @@
-<div align="center">
+# AsrServe 2.0 · Alpha
 
-<h1>AsrServe</h1>
-<h3>Ready-to-use Local Speech Recognition API Service</h3>
+同一个 Cohere Transcribe 2.0 模型处理文件和准实时转写。Apple Silicon 使用本机 MLX + Metal，Linux 网关向指定的私有 vLLM 服务发送音频段。每个实例只启用一个后端；本地识别失败不会转发到云端。
 
-Self-hosted realtime and offline speech recognition. AsrServe always ships state-of-the-art open models on the most efficient inference path available, and treats recognition quality as a first-class citizen.
+当前为独立开发版，不是 1.x 的原位升级。开发端口 `18003`。不安装 R2T2、Rust、外部标点或对齐模型，不提供热词、词级时间戳或说话人识别。旧模块暂存于 `legacy/v1/`，不在运行时、镜像和测试发现路径中。完整方案见 [重构设计](docs/cohere-v2-plan.md)，以本页为当前接口说明。
 
----
+## Apple Silicon
 
-![Static Badge](https://img.shields.io/badge/Python-3.11--3.12-blue?logo=python)
-![Static Badge](https://img.shields.io/badge/CUDA-13.0-%2376B900?logo=nvidia&logoColor=white)
-![Static Badge](https://img.shields.io/badge/vLLM-0.30-%23EE4C2C)
-![Static Badge](https://img.shields.io/badge/macOS-Apple_Silicon-black?logo=apple)
-
-</div>
-
-## Live Demo Site
-
-- **Web Demo**: https://asr.ieeio.com
-
-## Demo
-
-https://github.com/user-attachments/assets/ca6ed8ca-033d-4c58-85bb-2016d66151ea
-
-[Watch or download the original video](https://media.cdn.ieeio.com/qwenasr_client_demo.mp4)
-
-## Contact Author
-
-- **Email**: [pengzhia@gmail.com](mailto:pengzhia@gmail.com)
-- **WeChat**:
-
-<img src="./demo/contact.jpg" alt="WeChat QR code" width="220">
-
-## Release 1.0.5
-
-`v1.0.5` restores punctuation throughout file transcriptions, exposes recording context and hotwords, and adds OpenAI Realtime transcription.
-
-- **File punctuation**: CT-Transformer restores sentence boundaries using whole-file text context before alignment and speaker assignment. It runs on CPU and preserves the original words, case, spaces and numbers. The pinned punctuation checkpoint is downloaded on first startup if it is not already cached.
-- **File hotwords**: `/v1/audio/transcriptions` accepts `hotwords` and uses `prompt` for recording context, for both uploads and `audio_address`. Their combined limit is 2048 characters; they guide recognition without forcing replacements.
-- **OpenAI Realtime**: `/v1/realtime?intent=transcription` streams text as audio arrives, supports manual `commit`, `clear` and multiple turns, and uses the existing API key authentication. See the [protocol and SDK examples](docs/openai-realtime.md) for the supported transcription flow.
-- **Audio and alignment**: FFmpeg normalizes input audio. Optional uniform word timing avoids loading ForcedAligner; responses identify these timestamps as estimates.
-- **Native macOS service**: Apple Silicon can run the service through a user LaunchAgent, with install, update, restart and uninstall commands.
-- **Images**: `quantatrisk/asrserve:1.0.5-gpu` (amd64), `:1.0.5-cpu` (amd64/arm64) and `:1.0.5-ascend` (arm64, Ascend 910B branch).
-
-## Release 1.0.4
-
-`v1.0.4` replaces the whole model stack on both the backend and the browser client. In our own tests against `v1.0.3`, recognition accuracy improved by about **20%** and end-to-end efficiency by about **40%**.
-
-Breaking changes:
-
-- **Project rename**: `qwen3-asr` is now **AsrServe**. The GitHub repository, Python package and Docker images (`quantatrisk/asrserve`) use the new name; old GitHub URLs redirect automatically.
-- **ASR model**: Qwen3-ASR 1.7B/0.6B is replaced by [Confucius4-R2T2](https://github.com/netease-youdao/Confucius4-R2T2). Offline and realtime share one R2T2 engine (vLLM on CUDA, vendored Rust on CPU); the `model` request field no longer switches models.
-- **Speaker diarization**: CAM++ is replaced by [Nemotron-3-Diarization](https://huggingface.co/nvidia/Nemotron-3-Diarization) (up to 8 speakers). Realtime streams now also carry per-utterance speaker labels.
-- **Removed models**: FSMN VAD, the three CAM++ models and the Qwen3-ASR checkpoints are gone. Nemotron speech activity drives offline segmentation.
-- **Removed API**: the Alibaba Cloud compatible REST API (`/stream/v1/asr*`) is removed. Use the OpenAI-compatible `/v1/audio/transcriptions` and the native `/v1/stream` WebSocket.
-- **Deployment**: images are published on Docker Hub as `quantatrisk/asrserve:gpu` (amd64), `:cpu` (amd64/arm64) and `:ascend` (arm64, Ascend 910B branch), plus `1.0.4-*` version tags; `build.sh` builds from source. Compose files are `compose.yml` (GPU) and `compose.cpu.yml` (CPU) and no longer build. The only mount is `./models`. `docker-compose*.yml`, `deploy/prepare.sh` and the model export option are removed. The old `quantatrisk/qwen3-asr` Docker Hub repository is no longer updated.
-- **Runtime**: the CUDA image moves to CUDA 13.0 and vLLM 0.30; the service listens on port `17003`.
-
-Older release notes: [GitHub Releases](https://github.com/Quantatirsk/AsrServe/releases).
-
-## Features
-
-- **SOTA models, quality first**: Confucius4-R2T2 recognition, CT-Transformer offline punctuation, Nemotron speaker diarization and Qwen3-ForcedAligner word timestamps today; the stack moves whenever a better open model appears
-- **First-class macOS support**: runs natively on Apple Silicon through a bundled Rust inference backend, no Docker or GPU required
-- **Runs anywhere else too**: NVIDIA GPU (vLLM) and Linux CPU (amd64/arm64)
-- **Realtime and offline** in one service, sharing one set of R2T2 weights
-- **Speaker diarization** for files and live streams via Nemotron
-- **Word timestamps** via Qwen3-ForcedAligner
-- **OpenAI compatible** `/v1/audio/transcriptions`, works with the OpenAI SDK
-- **OpenAI Realtime transcription** `/v1/realtime`, with incremental text, manual commit and multiple turns per connection
-- **Browser recording page** at `/realtime`
-
-## Quick Start
+需要 uv、支持 MLX 的 macOS 和 Python 3.11–3.13，建议 3.13。首次需联网获取原版 2B 权重（约 4.29 GB），另预留本地量化缓存和临时空间。请在 **2.0 worktree 根目录**执行：
 
 ```bash
-docker compose up -d                        # GPU: quantatrisk/asrserve:gpu
-docker compose -f compose.cpu.yml up -d     # CPU: quantatrisk/asrserve:cpu (amd64/arm64)
+uv sync --locked --python 3.13
+uv run --no-sync python -m scripts.prepare_models
+uv run --no-sync python start.py
 ```
 
-Images are pulled from Docker Hub on first start; upgrade with `docker compose pull && docker compose up -d`. To build from source, run `./build.sh` (CPU: `TARGET=cpu ./build.sh`). Ascend 910B lives on the [`ascend-910b`](https://github.com/Quantatirsk/AsrServe/tree/ascend-910b) branch.
+打开 [本地转写页](http://127.0.0.1:18003/realtime)，可以上传文件、使用麦克风、复制定稿、导出 TXT。模型准备可断点续传；第二次启动无需联网。不要把 1.x 的 `.env` 或权重复制过来。
 
-On macOS, run natively instead (see [Deployment](docs/deployment.md#原生-cpu)):
+## Linux NVIDIA
 
 ```bash
-uv sync --frozen && ./scripts/build-rust.sh
-HF_HOME="$PWD/models/huggingface" uv run --no-sync python start.py   # http://localhost:8000
+docker compose config --quiet
+docker compose up -d --build
+docker compose logs -f cohere-vllm api
 ```
 
-The first start downloads the pinned models into `./models`. Default URL: `http://localhost:17003` (recording page `/realtime`, API docs `/docs`, health `/health`).
+Compose 只发布 `127.0.0.1:18003`，模型容器不暴露宿主端口。需要 NVIDIA Container Toolkit。也可把网关指向已有的、使用 `cohere` 为服务名的私有 Cohere vLLM 实例。详见 [部署、鉴权和离线准备](docs/deployment.md)。
 
-`.env` is optional; copy `.env.example` and uncomment what you need (API key, offline mode, GPU memory, CPU threads).
-
-For offline hosts, pre-download on a networked machine, copy the repository including `models/`, and set `HF_HUB_OFFLINE=1`:
+## 文件转写
 
 ```bash
-./scripts/prepare-models.sh                                   # uses the :gpu image, no GPU needed
-IMAGE=quantatrisk/asrserve:cpu ./scripts/prepare-models.sh   # or the :cpu image
+curl -f http://127.0.0.1:18003/health
+curl -f http://127.0.0.1:18003/v1/audio/transcriptions -F file=@speech.wav
+curl -f http://127.0.0.1:18003/v1/audio/transcriptions \
+  -F file=@speech.wav -F language=zh -F response_format=srt
 ```
 
-## File Transcription
+`POST /v1/audio/transcriptions` 只接受 multipart 表单。`file` 必填（≤256 MiB，解码后 ≤1 小时）。默认返回 `{"text":"…"}`。可选字段：
+
+- `language`：省略或 `auto` 自动识别，或者指定 `ar de el en es fr it ja ko nl pl pt vi zh` 之一。短音频建议显式指定。
+- `response_format`：`json`、`verbose_json`、`text`、`srt`、`vtt`。`verbose_json` 返回秒数 `duration`、`segments[{id,start,end,text}]`，仅在显式指定语言时返回 `language`。时间轴取自实际音频切点，不代表逐词精度。字幕使用最长 10 秒的短段，普通文本最长 30 秒，分段不同可能导致识别文字不同。
+- `model`：仅为 SDK 保留，唯一合法值 `cohere-transcribe-2.0`，可由 `GET /v1/models` 查询。
+
+不支持 `audio_address`、`prompt`、`hotwords`、`temperature`、`word_timestamps`、`timestamp_granularities[]`、`enable_speaker_diarization` 等历史字段。未知或重复字段返回 400；超限 413、满载 429、推理失败 502。没有 HTTP 心跳，代理须允许等待完整结果。
+
+## 准实时
+
+`WS /v2/stream` 取代 1.x 的 `/v1/stream`。先发 `{}` 或 `{"language":"zh","api_key":"…"}`，收到 `{"type":"ready","sample_rate":16000}` 再发送 16 kHz、单声道、PCM16 小端二进制帧（建议每帧 100–200 ms）。最后发送文本 `end`，等待 `done` 再关闭。
+
+- `partial`：同一 `id` 按递增的 `rev` 整句替换，不可拼接为定稿。
+- `final`：按段顺序交付，清除同 `id` 草稿，时间单位秒。`done.text` 是完整正文；`error` 表示失败，不能把草稿冒充最终结果。
+- `WS /v1/realtime?intent=transcription`：OpenAI 转写子集，默认 24 kHz PCM16 Base64，`input_audio_buffer.append` 后由客户端 `commit` 或 `clear`。仅发送定稿 `delta`，拼接等于 `completed.transcript`。不支持自由提示和服务器自动提交。
+
+模型本身不做流式解码。网关定期重识别当前短句，在停顿或最长窗口处收口；短句自动语言可能不稳定。不要把预览延迟当作最终文字延迟。
+
+## 验证
 
 ```bash
-curl http://localhost:17003/v1/audio/transcriptions \
-  -F file=@recording.wav \
-  -F model=confucius4-r2t2 \
-  -F 'hotwords=光谷水投,武汉新城,东湖高新区' \
-  -F response_format=verbose_json \
-  -F enable_speaker_diarization=true \
-  -F word_timestamps=true
+uv run --no-sync python -m pytest -q
+uv run --no-sync ruff check app scripts tests start.py
+# 在实际服务启动后，以有人声的文件测试文件转写和 1× WebSocket 回放
+uv run --no-sync python -m scripts.smoke speech.wav --language zh --realtime
 ```
 
-With `API_KEY` set, add `Authorization: Bearer <API_KEY>`. Speaker paragraphs follow the main speaker; raw overlapping activity is returned in `speaker_segments`.
+真实 2B 解码、WebSocket 回放和 Linux 网关构建结果见 [Alpha 本机验收记录](docs/v2-alpha-verification.md)。单元测试使用可控后端或模拟 HTTP，不能替代真实模型的准确率、延迟、并发及显存验收。浏览器需要 localhost 或 HTTPS。1.x 仍通过原部署独立运行，回滚时切回原地址，不在请求内切换引擎。
 
-`hotwords` supplies names and terminology; `prompt` supplies recording context. Both work for uploads and `audio_address`. Values are trimmed and combined in `prompt`, `hotwords` order with a newline, up to 2048 characters; longer requests return HTTP 400. Every ASR chunk receives the context as recognition guidance, without forced replacements or keyword weights.
+## 来源
 
-File transcription restores punctuation using whole-file text context before alignment and speaker assignment. CT-Transformer runs on CPU through FunASR, preserving the original text, case, spaces, numbers and existing sentence endings. Its pinned ModelScope checkpoint is downloaded into `models/`; details are in [Deployment](docs/deployment.md).
-
-## Realtime Transcription
-
-Connect to `ws://localhost:17003/v1/stream` and send 16 kHz mono int16 PCM. See the [realtime protocol](docs/realtime.md).
-
-For OpenAI clients, connect to `/v1/realtime?intent=transcription` and send Base64 PCM16 at 24 kHz. Text streams as audio arrives; the client commits each turn. Prompts and keywords guide recognition. See [OpenAI Realtime transcription](docs/openai-realtime.md) for SDK examples, authentication and supported features.
-
-## Documentation
-
-- [Deployment](docs/deployment.md): configuration, offline setup, native CPU, limits
-- [Realtime protocol](docs/realtime.md)
-- [OpenAI Realtime transcription](docs/openai-realtime.md)
-- [Acceptance scripts](scripts/benchmark/README.md)
-
-## Acknowledgements
-
-- [Confucius4-R2T2](https://github.com/netease-youdao/Confucius4-R2T2): speech recognition; source attribution in `deploy/R2T2-NOTICE`, weights under their own MODEL_LICENSE
-- [Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR): forced alignment
-- [Nemotron-3-Diarization](https://huggingface.co/nvidia/Nemotron-3-Diarization): speaker diarization
-- [QwenASR](https://github.com/huanglizhuo/QwenASR): vendored CPU Rust backend
+- [CohereLabs/cohere-transcribe-2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) 与 [vLLM 布局](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-vllm)：Apache-2.0 权重，仓库不包含权重。
+- [ninehills/cohere-asr-mlx](https://github.com/ninehills/cohere-asr-mlx)：MLX 推理及纯 NumPy 切段，MIT，Copyright (c) 2026 Tao Yang。见 [版本与改动](vendor/cohere_mlx/VENDORED_FROM.md) 和 [许可证](vendor/cohere_mlx/LICENSE)。

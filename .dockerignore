@@ -1,74 +1,75 @@
-# Git文件
+# Git & CI
 .git
 .gitignore
 .gitmodules
+.github/
 
-# Python缓存
+# Python caches
 __pycache__
-*.pyc
-*.pyo
-*.pyd
+*.py[cod]
 .Python
 *.so
 
-# 虚拟环境
-venv
-env
-ENV
+# Virtual environments
+venv/
+env/
+ENV/
+.venv/
+.venv*/
 
-# IDE文件
-.vscode
-.idea
+# IDE & OS
+.vscode/
+.idea/
 *.swp
 *.swo
-
-# 系统文件
 .DS_Store
 Thumbs.db
 
-# 日志文件
+# Logs & temp
 *.log
 logs/
-
-# 临时文件
 temp/
 tmp/
 *.tmp
 
-# 模型文件（这些将通过volume挂载）
+# Local models & weights
 models/
+model_exports/
 *.pt
 *.pth
 *.bin
 *.safetensors
 
-# 测试文件
+# Tests, docs, legacy & tooling
 tests/
 *.test
 coverage.*
-
-# 文档
+.pytest_cache/
+.coverage
+.ruff_cache/
+docs/
+demo/
+legacy/
+scripts/
 README.md
 *.md
-docs/
+pyrightconfig.json
 
-# 配置文件（可能包含敏感信息）
+# Secrets & compose/docker configs
 .env
 .env.*
+compose*.yml
+Dockerfile*
 
-# 其他
-.pytest_cache
-.coverage
-node_modules
+# Misc caches
+node_modules/
 .cache/
 benchmark_results/
 *-poc/
 *-poc.*/
-.ruff_cache/
 
-.venv/
-.venv*/
-model_exports/
-vendor/
-!vendor/qwenasr/
-vendor/qwenasr/target/
+# Exclude Mac-only MLX sources; keep only the MIT license notice needed by app/core
+vendor/*
+!vendor/cohere_mlx/
+vendor/cohere_mlx/*
+!vendor/cohere_mlx/LICENSE

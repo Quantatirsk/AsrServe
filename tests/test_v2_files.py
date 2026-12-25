@@ -1,0 +1,260 @@
+"""Gateway integration with actual multipart, decoding, scheduling and WebSockets."""
+
+import asyncio
+import io
+import wave
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+from app.backends.protocol import MODEL, RATE, Hypothesis
+from app.config import Settings
+from app.core import audio
+from app.core.segmenter import find_segment_boundaries
+from app.core.transcript import Segment, subtitles
+from app.main import create_app
+
+PATH = "/v1/audio/transcriptions"
+
+
+def wav(size=RATE, *, amplitude=500, rate=RATE, channels=1):
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as f:
+        f.setparams((channels, 2, rate, 0, "NONE", ""))
+        f.writeframes(np.full(size * channels, amplitude, dtype="<i2").tobytes())
+    return buf.getvalue()
+
+
+class Model:
+    def __init__(self):
+        self.ready = False
+        self.calls = []
+        self.limit = RATE * 30
+
+    async def start(self):
+        self.ready = True
+
+    async def healthy(self):
+        return self.ready
+
+    async def decode_batch(self, clips):
+        self.calls.extend(clips)
+        return [
+            Hypothesis(
+                c.id,
+                "Hello" if not c.start_sample else "again.",
+                "length" if len(c.pcm) > self.limit else "eos",
+            )
+            for c in reversed(clips)
+        ]
+
+    async def close(self):
+        self.ready = False
+
+
+@pytest.fixture
+def client():
+    model = Model()
+    with TestClient(create_app(Settings(), backend=model)) as conn:
+        yield conn, model
+    assert not model.ready
+
+
+def send(client, data=None, raw=None, **kwargs):
+    return client.post(
+        PATH,
+        files={"file": ("voice.wav", wav() if raw is None else raw, "audio/wav")},
+        data=data,
+        **kwargs,
+    )
+
+
+def test_minimal_and_discovery(client):
+    conn, model = client
+    assert conn.get("/health").json()["ready"]
+    assert conn.get("/v1/models").json()["data"][0]["id"] == MODEL
+    assert conn.get("/v1/config").status_code == 404
+    assert "/v2/stream" in conn.get("/realtime").text
+    assert "registerProcessor" in conn.get("/realtime/recorder.js").text
+    assert send(conn).json() == {"text": "Hello"}
+    assert model.calls[0].language is None
+    assert (
+        send(conn, {"response_format": "text", "model": MODEL, "language": "auto"}).text == "Hello"
+    )
+    schema = conn.get("/openapi.json").json()["paths"][PATH]["post"]["requestBody"]
+    assert set(schema["content"]["multipart/form-data"]["schema"]["properties"]) == {
+        "file",
+        "model",
+        "language",
+        "response_format",
+    }
+    model.ready = False
+    assert conn.get("/health").status_code == 503
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "audio_address",
+        "temperature",
+        "word_timestamps",
+        "prompt",
+        "hotwords",
+        "keywords",
+        "enable_speaker_diarization",
+        "timestamp_granularities[]",
+        "unknown",
+        "response_format",
+        "model",
+        "language",
+    ],
+)
+def test_reject_old_or_invalid(client, name):
+    conn, model = client
+    assert send(conn, {name: "invalid"}).status_code == 400
+    assert not model.calls
+
+
+def test_malformed_uploads(client, monkeypatch):
+    conn, model = client
+    assert conn.post(PATH).status_code == 400
+    assert (
+        conn.post(
+            PATH,
+            files=[
+                ("file", ("t.wav", wav())),
+                ("language", (None, "en")),
+                ("language", (None, "zh")),
+            ],
+        ).status_code
+        == 400
+    )
+    assert send(conn, raw=b"").status_code == 400
+    assert send(conn, raw=wav()[:-2]).status_code == 400
+    assert send(conn, raw=b"garbage").status_code == 400
+    monkeypatch.setattr(audio, "MAX_SECONDS", 1)
+    assert send(conn, raw=wav(RATE + 1)).status_code == 413
+    monkeypatch.setattr("app.api.files.MAX_UPLOAD", 1)
+    assert send(conn, raw=wav(4 * RATE)).status_code == 413
+    assert send(conn).status_code == 413
+    assert not model.calls
+
+
+def test_truncated_multipart_never_decodes_completed_file(client):
+    conn, model = client
+    body = (
+        b'--test\r\nContent-Disposition: form-data; name="file"; filename="voice.wav"\r\n\r\n'
+        + wav()
+        + b'\r\n--test\r\nContent-Disposition: form-data; name="prompt"\r\n\r\nunclosed'
+    )
+    response = conn.post(
+        PATH, content=body, headers={"content-type": "multipart/form-data; boundary=test"}
+    )
+    assert response.status_code == 400 and not model.calls
+
+
+def test_auth_and_origin_before_work():
+    model = Model()
+    with TestClient(create_app(Settings(api_key="secret"), backend=model)) as conn:
+        assert conn.get("/health").status_code == 401
+        assert send(conn).status_code == 401
+        headers = {"Authorization": "Bearer secret"}
+        assert send(conn, headers={**headers, "Origin": "https://other.invalid"}).status_code == 401
+        assert send(conn, headers=headers).status_code == 200
+        with conn.websocket_connect("/v2/stream?token=secret") as ws:
+            ws.send_json({})
+            assert ws.receive_json()["type"] == "error"
+        with conn.websocket_connect(
+            "/v2/stream", headers={"Origin": "https://other.invalid"}
+        ) as ws:
+            ws.send_json({"api_key": "secret"})
+            assert ws.receive_json()["code"] == "unauthorized"
+        with conn.websocket_connect("/v2/stream") as ws:
+            ws.send_json({"api_key": "secret", "language": "zh"})
+            assert ws.receive_json()["type"] == "ready"
+            ws.send_bytes(wav()[44:])
+            ws.send_text("end")
+            events = []
+            while True:
+                item = ws.receive_json()
+                events.append(item)
+                if item["type"] in ("error", "done"):
+                    break
+            assert events[-1]["type"] == "done" and events[-1]["text"] == "Hello"
+            assert sum(e["type"] == "final" for e in events) == 1
+
+
+def test_real_audio_converter(client):
+    conn, model = client
+    response = send(
+        conn,
+        {"language": "en", "response_format": "verbose_json"},
+        wav(44100, rate=44100, channels=2),
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["duration"] == pytest.approx(1, abs=0.01)
+    assert model.calls[0].language == "en" and model.calls[0].pcm.dtype == np.float32
+
+
+def test_long_and_truncation(client):
+    conn, model = client
+    r = send(conn, {"response_format": "verbose_json"}, wav(30 * RATE + 1))
+    assert r.status_code == 200
+    data = r.json()
+    assert (
+        "language" not in data
+        and "words" not in data
+        and "x-word-timestamp-method" not in r.headers
+    )
+    assert data["text"] == "Hello again."
+    a, b = data["segments"]
+    assert (
+        a["start"] == 0
+        and a["end"] == b["start"]
+        and b["end"] == data["duration"] == (30 * RATE + 1) / RATE
+    )
+    model.limit = 3 * RATE
+    assert send(conn, raw=wav(4 * RATE)).json() == {"text": "Hello again."}
+    model.limit = 0
+    assert send(conn, raw=wav(4 * RATE)).status_code == 502
+
+
+def test_subtitles_and_zero(client):
+    conn, model = client
+    assert send(conn, raw=wav(amplitude=0)).json() == {"text": ""}
+    assert not model.calls
+    for fmt in ["vtt", "srt"]:
+        response = send(conn, {"response_format": fmt}, wav(11 * RATE))
+        assert response.status_code == 200
+        assert response.text.count("-->") == 2
+        assert response.text.startswith("WEBVTT") == (fmt == "vtt")
+    assert max(len(c.pcm) for c in model.calls) <= RATE * 10
+    assert "00:01:00,000" in subtitles([Segment(0, 60 * RATE - 1, "ok")], vtt=False)
+
+
+@pytest.mark.parametrize("size", [480000, 480001, 480040, 480239, 480399, 959999, 960001, 2161920])
+def test_exact_sample_boundaries(size):
+    pcm = np.random.default_rng(size).standard_normal(size, dtype=np.float32)
+    spans = find_segment_boundaries(pcm)
+    assert all(0 < b - a <= 480000 for a, b in spans)
+    np.testing.assert_array_equal(np.concatenate([pcm[a:b] for a, b in spans]), pcm)
+
+
+def test_server_dispatch_offline_concurrently():
+    class Parallel(Model):
+        async def decode_batch(self, clips):
+            assert len(clips) == 1
+            if clips[0].start_sample == 0:
+                await asyncio.wait_for(self.started.wait(), 2)
+            else:
+                self.started.set()
+            return await super().decode_batch(clips)
+
+    model = Parallel()
+    model.started = asyncio.Event()
+    with TestClient(
+        create_app(Settings(backend="vllm", vllm_url="http://vllm:8000"), backend=model)
+    ) as conn:
+        assert send(conn, raw=wav(31 * RATE)).json() == {"text": "Hello again."}
+        assert model.calls[-1].start_sample == 0

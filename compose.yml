@@ -1,13 +1,38 @@
-name: asrserve
+name: asrserve-v2-dev
+
 services:
-  asr:
-    image: quantatrisk/asrserve:gpu
-    ports:
-      - "17003:8000"
-    shm_size: 4gb
+  cohere-vllm:
+    image: vllm/vllm-openai:cohere-asr-v2@sha256:e9017cae8e0c7ef40f68fe4dd811b355a327fb88bf5d0449b9e6d5f4b3480901
     init: true
     restart: unless-stopped
+    shm_size: ${VLLM_SHM_SIZE:-4gb}
     stop_grace_period: 60s
+    environment:
+      VLLM_USE_V2_MODEL_RUNNER: "1"
+      VLLM_NO_USAGE_STATS: "1"
+      VLLM_API_KEY: "${VLLM_API_KEY:-}"
+      VLLM_MAX_AUDIO_PREPROCESS_WORKERS: "${VLLM_MAX_AUDIO_PREPROCESS_WORKERS:-3}"
+      HF_HOME: /root/.cache/huggingface
+      HF_HUB_DISABLE_PROGRESS_BARS: "1"
+      HF_HUB_OFFLINE: "${HF_HUB_OFFLINE:-0}"
+      HF_ENDPOINT: "${HF_ENDPOINT:-https://huggingface.co}"
+    command:
+      - CohereLabs/cohere-transcribe-2.0-vllm
+      - --revision
+      - faabecdb2427a8a7d2ea1715927cb8cf8caf4f25
+      - --served-model-name
+      - cohere
+      - --trust-remote-code
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --max-num-seqs
+      - "${VLLM_MAX_NUM_SEQS:-32}"
+      - --gpu-memory-utilization
+      - "${VLLM_GPU_MEMORY_UTILIZATION:-0.80}"
+    volumes:
+      - cohere_vllm_cache:/root/.cache/huggingface
     deploy:
       resources:
         reservations:
@@ -15,8 +40,51 @@ services:
             - driver: nvidia
               device_ids: ["${ASR_GPU:-0}"]
               capabilities: [gpu]
-    env_file:
-      - path: .env
-        required: false
-    volumes:
-      - ./models:/app/models
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import sys, urllib.request; opener = urllib.request.build_opener(urllib.request.ProxyHandler({})); resp = opener.open('http://127.0.0.1:8000/health', timeout=4); sys.exit(0 if resp.status == 200 else 1)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 120s
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: asrserve-v2-dev-api:local
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    ports:
+      - "127.0.0.1:18003:18003"
+    depends_on:
+      cohere-vllm:
+        condition: service_healthy
+    environment:
+      ASR_BACKEND: vllm
+      VLLM_URL: http://cohere-vllm:8000
+      VLLM_API_KEY: "${VLLM_API_KEY:-}"
+      HOST: 0.0.0.0
+      PORT: "18003"
+      API_KEY: "${API_KEY:-}"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os, sys, urllib.request; port = os.environ.get('PORT', '18003'); key = os.environ.get('API_KEY', '').strip(); headers = {'Authorization': f'Bearer {key}'} if key else {}; req = urllib.request.Request(f'http://127.0.0.1:{port}/health', headers=headers); opener = urllib.request.build_opener(urllib.request.ProxyHandler({})); resp = opener.open(req, timeout=4); sys.exit(0 if resp.status == 200 else 1)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+
+volumes:
+  cohere_vllm_cache:

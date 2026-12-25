@@ -1,139 +1,44 @@
-# 部署
+# AsrServe 2.0 开发部署
 
-## Docker
+本分支从 `943694e` 分出，和 1.x 可以并存。请分别使用各自的虚拟环境、模型目录、启动命令和端口。不要在 1.x 目录运行 2.0 安装脚本或覆盖 1.x 镜像标签。
 
-需要 Docker Compose 2.24+。GPU 还需 NVIDIA 驱动和 NVIDIA Container Toolkit，支持 Linux amd64；CPU 支持 Linux amd64/arm64，x86 要求 x86-64-v3（含 AVX2/FMA）。macOS/Windows 可使用 Docker Desktop 的 Linux 容器，Windows 尚未实机验收。
+## Mac
 
-Compose 只引用镜像，不含构建参数：
+在 Apple Silicon 本机执行（不要在 Linux 容器里使用 MLX）：
 
 ```bash
-docker compose up -d                        # GPU
-docker compose -f compose.cpu.yml up -d     # CPU
-docker compose logs -f asr
+uv sync --locked --python 3.13
+uv run --no-sync python -m scripts.prepare_models
+uv run --no-sync python -m scripts.prepare_models --verify
+uv run --no-sync python start.py
 ```
 
-| 镜像 | 架构 | 版本标签 |
-| --- | --- | --- |
-| `quantatrisk/asrserve:gpu` | linux/amd64 | `1.0.5-gpu` |
-| `quantatrisk/asrserve:cpu` | linux/amd64、linux/arm64 | `1.0.5-cpu` |
-| `quantatrisk/asrserve:ascend` | linux/arm64（Ascend 910B） | `1.0.5-ascend` |
+- `scripts.prepare_models` 固定从 `CohereLabs/cohere-transcribe-2.0@e7a14c47621a0b2f905fe22e42f601ac0e218201` 取四个文件，校验大小及 SHA-256 后原子发布，默认同时准备 Q8-Q6。`--download-only` 跳过量化；`--verify` 仅检查本地原始权重和配置。启动时只读本地快照，不走在线兜底；首次量化需要模型目录可写。
+- 下载和初始化使用同一进程锁。遇到网络超时可重新执行相同命令续传，勿同时执行多个实例。断网复制需携带 `models/<revision>/` 中全部四个原始文件及匹配的量化缓存，不要混用 `-vllm` 布局。建议至少预留 10 GB 可用空间。第一版只验证同一实例一个常驻 Metal 工作线程。
+- 普通 PCM16、单声道、16 kHz WAV 直接读取。其他容器交给系统 `/usr/bin/afconvert`；并非所有视频均能解码。无法解码时可先转成标准 WAV。
+- 启动命令只读进程环境，不自动读取 `.env`。默认 `HOST=127.0.0.1`、`PORT=18003`。仅本机匿名使用时可不设置 `API_KEY`。跨主机使用须设置强密钥、启用 HTTPS，不能把无鉴权的 API 暴露到公网。
 
-Ascend 910B 使用 [`ascend-910b`](https://github.com/Quantatirsk/AsrServe/tree/ascend-910b) 分支的 Compose 文件及部署说明。
-
-本地没有镜像时自动从 Docker Hub 拉取，升级执行 `docker compose pull && docker compose up -d`。需要固定版本时把 compose 的 `image` 改为版本标签。从源码构建：`./build.sh` 生成 `:gpu`，`TARGET=cpu ./build.sh` 生成本机架构的 `:cpu`，同名标签会覆盖拉取的镜像。首次启动自动下载缺失模型，健康检查宽限 600 秒。
-
-### 离线部署
-
-在有网络的机器拉取镜像并预下载模型，再用 `docker save`/`docker load` 迁移镜像，把整个仓库目录（含 `models/`）拷到目标机：
+可选登录启动（只在手动测试通过并停止前台开发进程后使用）：
 
 ```bash
-./scripts/prepare-models.sh                                   # 用 :gpu 镜像
-IMAGE=quantatrisk/asrserve:cpu ./scripts/prepare-models.sh   # 用 :cpu 镜像
-```
-
-脚本在服务镜像内下载并校验，只挂载 `./models`，不需要 GPU；两个镜像下载的模型相同。需要镜像站时加 `HF_ENDPOINT=https://hf-mirror.com`。目标机在 `.env` 设置 `HF_HUB_OFFLINE=1`，模型缺失时启动失败而不是联网。
-
-默认端口 17003，需要改端口时直接修改 compose 的 `ports`。浏览器录音需要 localhost 或 HTTPS；反向代理须支持 WebSocket Upgrade，并给长录音请求足够的上传大小和超时时间。
-
-## 配置
-
-无需 `.env` 即可使用默认值。自定义时复制 `.env.example` 为 `.env`，只取消需要的注释。
-
-| 参数 | 默认值 | 用途 |
-| --- | --- | --- |
-| `ASR_GPU` | `0` | 宿主机 GPU 编号 |
-| `API_KEY` | 空 | 公共接口鉴权 |
-| `HF_HUB_OFFLINE` | `0` | 模型齐全后设为 `1` 禁止下载 |
-| `HF_ENDPOINT` | 官方地址 | 可选 Hugging Face 镜像 |
-| `R2T2_GPU_MEMORY_UTILIZATION` | `0.30` | R2T2 显存比例 |
-| `FORCED_ALIGNER_GPU_MEMORY_UTILIZATION` | `0.15` | 对齐模型显存比例 |
-| `R2T2_CHUNK_SECONDS` | `0.64` | GPU 和 CPU 实时解码间隔（秒），允许范围 0.08–2 |
-| `R2T2_CPU_THREADS` | `8` | Rust CPU 线程 |
-| `OPENBLAS_NUM_THREADS` | GPU `4`、CPU `8` | 矩阵运算线程 |
-
-显存比例均相对于整张显卡，需另给 Nemotron FP32 和运行时留空间。CPU 线程数按目标机器调节。
-
-应用参数通过 `.env` 传入容器；仅在宿主机 shell 中 export 不会自动传入。镜像固定 `DEVICE`，会话数默认 GPU 4、CPU 1。需要时可在 `.env` 添加 `R2T2_MAX_SESSIONS`、`R2T2_MAX_MODEL_LEN`（16384）、`R2T2_ENFORCE_EAGER`（0）或 `R2T2_CHUNK_SECONDS`（GPU 和 CPU 均为 0.64）。内部鉴权可设置 `R2T2_INTERNAL_TOKEN`。
-
-## 模型与运行数据
-
-唯一挂载 `./models:/app/models`：`models/huggingface` 存放 R2T2 与强制对齐模型，`models/nemotron-3-diarization` 存放 Nemotron，`models/modelscope/hub/models/iic/punc_ct-transformer_zh-cn-common-vocab272727-pytorch` 存放 CT-Transformer。日志用 `docker compose logs`，临时音频与编译缓存留在容器内。
-
-R2T2 revision 固定为 `185ce639118ad1362d049ca0d8ed04b6ec5cd6c9`，Nemotron revision 为 `f667ed73aee57d40cc39428eb768b4fd87a0a29e`。Python 依赖由 `uv.lock` 锁定。
-
-CT-Transformer 复用此前的约 292 MB 标点权重，固定 ModelScope `v2.0.4` 并校验三个必需文件的 SHA-256。文件转写默认在 CPU 上恢复段内及句尾标点，不额外占用 GPU 显存。已有匹配缓存可直接复用，缺失时首次启动自动下载；`HF_HUB_OFFLINE=1` 同时禁止该模型的下载。升级此修复需重建镜像或同步更新后的依赖。
-
-## 原生 CPU
-
-需要 Python 3.11–3.12、uv、Rust、FFmpeg；Linux 还需 libsndfile 和 OpenBLAS 开发库（Debian/Ubuntu：`libsndfile1 libopenblas-dev`）。macOS 支持 Apple Silicon。
-
-```bash
-uv sync --frozen --extra cpu  # macOS 去掉 --extra cpu
-./scripts/build-rust.sh
-HF_HOME="$PWD/models/huggingface" \
-DEVICE=cpu OPENBLAS_NUM_THREADS=8 uv run --no-sync python start.py
-```
-
-原生服务端口为 8000，首次启动同样自动下载模型到 `models/`。使用自定义 `CARGO_TARGET_DIR` 时，另设置 `R2T2_CPU_LIBRARY_PATH` 指向构建的动态库。原生 Linux GPU 使用 `uv sync --frozen --extra cuda`；macOS 默认 CPU，Linux 默认 CUDA，不自动降级。
-
-## 验证与边界
-
-```bash
-docker compose ps
-curl http://localhost:17003/health
-```
-
-配置鉴权时添加 `Authorization: Bearer <API_KEY>`。文件转写示例见 [README](../README.md)，实时与并发验收见 [benchmark](../scripts/benchmark/README.md)。
-
-启动器依次加载私有推理引擎与公共 API，任一进程异常则关闭全部子进程。私有引擎只监听容器内 `127.0.0.1:8001`；健康检查等待模型就绪，启动宽限期为 600 秒。
-
-CPU 推理不可中途抢占，同时跑实时与离线会增加延迟。历史 M5 Pro 短样本纯识别 RTF 约 0.08–0.13；Linux amd64 完整 5 分钟录音约耗时 310 秒，不能按 Mac 结果承诺实时性能。Linux arm64 已验证构建和动态库加载，完整模型链路尚未验收。
-
-Nemotron 最多支持 8 个说话人。混合语言可能漏词，重叠发言仍受单路 ASR 限制；时间戳边界合法不代表人工对齐准确。模型质量和长时并发须在目标硬件用真实录音验收。
-
-## macOS 登录自启
-
-使用用户级 LaunchAgent，开机登录后启动，退出登录时停止；不需要 `sudo`。
-先完成原生 CPU 的依赖安装和 Rust 构建，然后安装服务：
-
-```bash
-uv sync --frozen
-./scripts/build-rust.sh
-ALIGNMENT_MODE=uniform HF_HOME="$PWD/models/huggingface" \
-  ./scripts/start-native.sh --download-models
+uv run --no-sync python scripts/macos-service.py show
 uv run --no-sync python scripts/macos-service.py install
+uv run --no-sync python scripts/macos-service.py disable
 ```
 
-安装器立即启动服务，默认 CPU、8 个 Rust 线程、1 个实时会话和 `uniform` 对齐。
-安装器将 Git 已跟踪文件、编译好的 Rust 库和 `.env` 复制到
-`~/Library/Application Support/AsrServe`，在那里创建独立 `.venv`。
-模型通过 macOS APFS 克隆复制到运行目录，避免重复占用初始数据块。
-这避开后台进程访问 `Documents` 的隐私限制，不需要全磁盘访问权限。
-启动不会安装依赖或编译；更新源码或 `.env` 后重新运行安装器。
+Label 为 `com.asrserve.cohere.dev`。安装器仅复制应用、MLX 源码及锁文件，在 `~/Library/Application Support/AsrServe-v2-dev/` 建独立环境，使用 APFS 克隆已验证的原始权重；第一次启动在运行目录生成量化缓存。不会复制 `.env`、1.x 配置、Python 环境或现有密钥。登录服务固定监听回环地址，适合单用户本机。`disable` 禁止自启并停止该 Label，保留日志及模型。更新前先 disable。当前未做签名应用分发。
 
-`ALIGNMENT_MODE=forced` 使用 Qwen ForcedAligner；`uniform` 按文本单元均分音频片段时长，
-中文按字、英文按词，不下载、校验或加载 ForcedAligner。
-均分时间戳不反映实际停顿，也可能影响说话人切换处的字词归属。
-Verbose JSON 的 `word_timestamp_method` 和响应头 `X-Word-Timestamp-Method`
-分别标记 `forced_alignment` 或 `uniform_fallback`，后者是主动选择的估算模式。
-普通启动默认 `forced`，LaunchAgent 默认 `uniform`。
+## Linux / NVIDIA
 
-重新安装可以更改对齐模式和线程数：
+需要 Docker Compose、NVIDIA 驱动及 Container Toolkit。`compose.yml` 项目名为 `asrserve-v2-dev`。只构建本地 `asrserve-v2-dev-api:local`，不发布 `gpu`、`cpu` 或 `latest` 标签。API 镜像包括 FFmpeg，不包含 MLX、PyTorch、CUDA 或模型。vLLM 镜像固定到 Cohere 专用 digest，内部模型为 `CohereLabs/cohere-transcribe-2.0-vllm@faabecdb2427a8a7d2ea1715927cb8cf8caf4f25`，服务名 `cohere`，使用 V2 runner。
 
-```bash
-uv run --no-sync python scripts/macos-service.py install --alignment-mode forced --threads 8
-```
+1. 可根据根目录 `.env.example` 在本 worktree 单独配置 Compose。为 API 和推理服务设置不同的 `API_KEY`、`VLLM_API_KEY`。`ASR_GPU` 默认 `0`。`VLLM_GPU_MEMORY_UTILIZATION` 和 `VLLM_MAX_NUM_SEQS` 默认 `0.80`、`32`，是起测值，不是特定显卡的容量承诺。
+2. `docker compose config --quiet` 后 `docker compose up -d --build`。用 `docker compose ps` 及 `docker compose logs -f cohere-vllm api` 查看启动过程。只对宿主机回环地址公开 18003；不要直接暴露模型端口。
+3. 首次联网获取模型，缓存进独立 Docker 具名卷。断网重启前应确认权重、镜像均已存在；设置 `HF_HUB_OFFLINE=1`，使用 `docker compose up -d --no-build --pull never`。迁移到别的机器还需分别迁移两个镜像和模型卷。此流程需在目标 GPU 实测。
+4. 已有兼容推理服务时，可不启动 Compose，直接运行 `ASR_BACKEND=vllm VLLM_URL=http://127.0.0.1:8000 uv run --no-sync python start.py`。URL 为基础地址，不含 `/v1`；网关向其发送分段 WAV。私有上游连接不使用系统代理，也不会自动重定向。
 
-LaunchAgent 明确设置的参数优先于仓库 `.env`；其余配置由复制后的 `.env` 提供。
-以下路径均相对于运行目录：模型存放于 `models/`，后台输出在 `logs/launchd.stdout.log`、`logs/launchd.stderr.log`，
-应用日志使用现有轮转设置。长时间运行时定期清理 launchd 的输出日志。
-本机脚本固定公共端口为 `0.0.0.0:17003`，内部推理端口仍为 `8001`。局域网访问可在 `.env` 配置 `API_KEY`。
+## 验收与安全
 
-```bash
-./scripts/start-native.sh --healthcheck
-launchctl print "gui/$(id -u)/com.asrserve.native"
-launchctl kickstart -k "gui/$(id -u)/com.asrserve.native"
-uv run --no-sync python scripts/macos-service.py uninstall
-```
-
-卸载只停止自启并删除 plist，保留模型、配置和日志。休眠期间不提供推理服务。
+- HTTP 使用 `Authorization: Bearer <API_KEY>`，包括 `/health` 和 `/v1/models`。原生浏览器 WebSocket 在第一条 JSON 中传 `api_key`，不要写进 URL。网关检查浏览器 Origin；代理必须保留正确的 Host/协议并支持 WebSocket Upgrade。请给长音频预留足够的上传与响应时间。
+- `/health` 返回 `ready`、`backend`、`model`、`active` 和 `queued`，不可用时 HTTP 503。vLLM 启动探针会执行一次短音频推理，后续探测只访问上游 `/health`。`scripts.smoke` 用真实人声检测非空文本、时间轴及可选实时回放，不输出原文，不能替代准确率评测。
+- 基础版不含分人、模型切换、外置强制对齐和 URL 抓取。会议能力另行验收。对比旧版使用同一授权录音，分开测中文 CER、英文 WER、首稿和最终定稿延迟；在目标硬件完成之前不要替换生产部署。

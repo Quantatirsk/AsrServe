@@ -1,130 +1,108 @@
-# -*- coding: utf-8 -*-
-"""
-FastAPI应用创建和配置
-"""
+"""One gateway, one backend. Loading a model is a lifespan operation, never an import."""
 
-import warnings
-import os
-import logging
+import asyncio
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
-from fastapi_offline import FastAPIOffline
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse
+from pathlib import Path
 
-from .core.config import settings
-from .services.asr.runtime import get_runtime_router
-from .core.exceptions import (
-    APIException,
-    api_exception_handler,
-    general_exception_handler,
-)
-from .core.logging import setup_logging
-from .core.executor import shutdown_executor
-from .api.v1 import api_router
+from fastapi import Depends, FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse
+from starlette.requests import ClientDisconnect
 
-# 忽略 Pydantic V2 兼容性警告
-warnings.filterwarnings("ignore", message="Valid config keys have changed in V2")
-warnings.filterwarnings("ignore", message=".*has conflict with protected namespace.*")
-warnings.filterwarnings("ignore", category=UserWarning, module="pydantic")
+from app import __version__
+from app.api import files, openai_realtime, stream
+from app.api.security import authorize
+from app.backends.protocol import MODEL, Backend, BackendError, BusyError
+from app.config import Settings
+from app.core.scheduler import Scheduler
 
-logger = logging.getLogger(__name__)
+STATIC = Path(__file__).with_name("static")
 
 
-def cleanup_temp_directory():
-    """清理临时目录中的旧文件"""
-    import time
+def make_backend(settings: Settings) -> Backend:
+    if settings.backend == "mlx":
+        from app.backends.mlx import MlxBackend
 
-    temp_dir = settings.TEMP_DIR
-    if not os.path.exists(temp_dir):
-        return
+        return MlxBackend()
+    from app.backends.vllm_http import VllmBackend
 
-    # 清理超过 1 小时的临时文件
-    max_age_seconds = 3600
-    current_time = time.time()
-    cleaned_count = 0
-
-    try:
-        for filename in os.listdir(temp_dir):
-            filepath = os.path.join(temp_dir, filename)
-            if os.path.isfile(filepath):
-                file_age = current_time - os.path.getmtime(filepath)
-                if file_age > max_age_seconds:
-                    try:
-                        os.remove(filepath)
-                        cleaned_count += 1
-                    except Exception:
-                        pass
-
-        if cleaned_count > 0:
-            logger.info(f"已清理 {cleaned_count} 个过期临时文件")
-    except Exception as e:
-        logger.warning(f"清理临时目录时出错: {e}")
+    return VllmBackend(settings.vllm_url, settings.vllm_api_key)
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    """Require every offline component before accepting traffic."""
-    from .utils.model_loader import preload_models, verify_required_models_integrity
+def create_app(settings: Settings | None = None, *, backend: Backend | None = None) -> FastAPI:
+    settings = settings or Settings.from_env()
+    local = settings.backend == "mlx"
 
-    cleanup_temp_directory()
-    integrity = verify_required_models_integrity()
-    if integrity["invalid_models"]:
-        raise RuntimeError("Required model integrity check failed")
-    preload_models()
-    logger.info("R2T2, Nemotron and punctuation ready; alignment_mode=%s", settings.ALIGNMENT_MODE)
-    try:
-        yield
-    finally:
-        shutdown_executor()
+    @asynccontextmanager
+    async def lifespan(api: FastAPI):
+        model = backend if backend is not None else make_backend(settings)
+        scheduler = Scheduler(model, workers=1 if local else 8, interruptible=not local)
+        api.state.scheduler = scheduler
+        api.state.file_slots = asyncio.Semaphore(2 if local else 4)
+        api.state.stream_slots = asyncio.Semaphore(1 if local else 4)
+        try:
+            await model.start()
+            scheduler.start()
+            yield
+        finally:
+            await scheduler.close()
+            await model.close()
 
-        get_runtime_router().close()
-        from .utils.speaker_diarizer import close_speaker_diarizer
-
-        close_speaker_diarizer()
-        from .services.asr.punctuation import close_punctuation_model
-
-        close_punctuation_model()
-
-
-def create_app() -> FastAPI:
-    """创建FastAPI应用"""
-
-    # 设置日志
-    setup_logging()
-
-    app = FastAPIOffline(
-        title=settings.APP_NAME,
-        description=settings.APP_DESCRIPTION,
-        version=settings.APP_VERSION,
-        docs_url=settings.docs_url,
-        redoc_url=settings.redoc_url,
-        lifespan=lifespan,  # 添加生命周期管理
+    api = FastAPI(
+        title="AsrServe", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None
     )
+    api.state.settings = settings
+    for module in (files, stream, openai_realtime):
+        api.include_router(module.router)
 
-    # 添加CORS中间件
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    @api.exception_handler(BusyError)
+    async def busy(request: Request, exc: BusyError):
+        return JSONResponse(
+            {"detail": "Service busy; retry shortly"}, 429, headers={"Retry-After": "1"}
+        )
 
-    # 注册异常处理器
-    app.add_exception_handler(APIException, api_exception_handler)
-    app.add_exception_handler(Exception, general_exception_handler)
+    @api.exception_handler(BackendError)
+    async def failed(request: Request, exc: BackendError):
+        # Do not expose upstream response bodies, keys or file paths.
+        return JSONResponse(
+            {"detail": "Decode failed or was truncated; no partial result returned"}, 502
+        )
 
-    # 注册API路由
-    app.include_router(api_router)
+    @api.exception_handler(ClientDisconnect)
+    async def disconnected(request: Request, exc: ClientDisconnect):
+        return JSONResponse({"detail": "Client disconnected"}, 499)
 
-    # 根路径
-    @app.get("/", include_in_schema=False)
-    async def root():
-        return RedirectResponse("realtime")
+    @api.get("/health", dependencies=[Depends(authorize)])
+    async def health():
+        scheduler = api.state.scheduler
+        ready = await scheduler.backend.healthy()
+        return JSONResponse(
+            {
+                "ready": ready,
+                "version": __version__,
+                "model": MODEL,
+                "backend": settings.backend,
+                "queued": scheduler.pending,
+                "active": scheduler.active,
+            },
+            status_code=200 if ready else 503,
+        )
 
-    return app
+    @api.get("/v1/models", dependencies=[Depends(authorize)])
+    async def models():
+        return {
+            "object": "list",
+            "data": [{"object": "model", "id": MODEL, "owned_by": "CohereLabs", "created": 0}],
+        }
+
+    @api.get("/realtime", include_in_schema=False)
+    async def page():
+        return FileResponse(STATIC / "realtime.html", headers={"Cache-Control": "no-store"})
+
+    @api.get("/realtime/recorder.js", include_in_schema=False)
+    async def recorder():
+        return FileResponse(STATIC / "recorder.js", media_type="text/javascript")
+
+    return api
 
 
-# 创建全局应用实例
 app = create_app()

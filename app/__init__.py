@@ -1,6 +1,3 @@
-# -*- coding: utf-8 -*-
-"""R2T2 application package."""
+"""AsrServe — Cohere Transcribe 2 gateway."""
 
-__version__ = "1.0.5"
-__author__ = "Nexa Team"
-__description__ = "R2T2 speech recognition API service"
+__version__ = "2.0.0a1"

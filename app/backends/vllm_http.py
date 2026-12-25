@@ -1,0 +1,273 @@
+"""Linux HTTP backend adapter for Cohere Transcribe 2.0 on vLLM."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import wave
+from typing import Literal
+from urllib.parse import urlparse
+
+import httpx
+import numpy as np
+
+from .protocol import RATE, BackendError, Clip, Hypothesis
+
+VLLM_MODEL = "cohere"
+TRANSCRIPTIONS_PATH = "v1/audio/transcriptions"
+HEALTH_PATH = "health"
+PROBE_SAMPLES = RATE // 2  # 0.5 s short-audio readiness probe
+DEFAULT_TIMEOUT = 60.0
+DEFAULT_HEALTH_TIMEOUT = 5.0
+DEFAULT_PROBE_TIMEOUT = 30.0
+DEFAULT_MAX_CONCURRENCY = 8
+DEFAULT_MAX_RESPONSE_BYTES = 1_048_576
+
+
+def _normalize_base_url(base_url: str) -> str:
+    if not isinstance(base_url, str):
+        raise ValueError("base_url must be a string")
+    cleaned = base_url.strip().rstrip("/")
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Invalid vLLM base_url: {base_url!r}")
+    return cleaned
+
+
+def _encode_wav_pcm16(pcm: np.ndarray) -> bytes:
+    if not np.all(np.isfinite(pcm)):
+        raise BackendError("Clip PCM contains non-finite samples")
+    clipped = np.clip(pcm, -1.0, 1.0)
+    pcm16 = np.rint(clipped * 32767.0).astype("<i2")
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(RATE)
+        wf.writeframes(pcm16.tobytes())
+    return buf.getvalue()
+
+
+def _parse_finish_reason(value: object) -> Literal["eos", "length", "unknown"]:
+    if value in ("eos", "stop"):
+        return "eos"
+    if value == "length":
+        return "length"
+    return "unknown"
+
+
+async def _read_limited_body(response: httpx.Response, max_bytes: int) -> bytes:
+    content_length = response.headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length) > max_bytes:
+                raise BackendError(f"vLLM response exceeded {max_bytes} bytes")
+        except ValueError:
+            pass
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in response.aiter_bytes():
+        total += len(chunk)
+        if total > max_bytes:
+            raise BackendError(f"vLLM response exceeded {max_bytes} bytes")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def _read_error_snippet(response: httpx.Response, limit: int = 512) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in response.aiter_bytes():
+        remaining = limit - total
+        if remaining <= 0:
+            break
+        chunks.append(chunk[:remaining])
+        total += len(chunks[-1])
+        if total >= limit:
+            break
+    return b"".join(chunks)
+
+
+class VllmBackend:
+    """Async HTTP client backend targeting a private vLLM Cohere ASR server."""
+
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str = "",
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+        timeout: float | httpx.Timeout = DEFAULT_TIMEOUT,
+        health_timeout: float = DEFAULT_HEALTH_TIMEOUT,
+        probe_timeout: float = DEFAULT_PROBE_TIMEOUT,
+        max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
+        max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+    ) -> None:
+        if max_concurrency < 1:
+            raise ValueError("max_concurrency must be >= 1")
+        if max_response_bytes < 1:
+            raise ValueError("max_response_bytes must be >= 1")
+        if health_timeout <= 0 or probe_timeout <= 0:
+            raise ValueError("timeouts must be positive")
+
+        self._base_url = _normalize_base_url(base_url)
+        self._api_key = api_key.strip() if isinstance(api_key, str) else ""
+        self._health_timeout = health_timeout
+        self._probe_timeout = probe_timeout
+        self._max_concurrency = max_concurrency
+        self._max_response_bytes = max_response_bytes
+        self._semaphore = asyncio.Semaphore(max_concurrency)
+        self._closed = False
+
+        headers: dict[str, str] = {}
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+
+        limits = httpx.Limits(
+            max_connections=max(max_concurrency + 4, 16),
+            max_keepalive_connections=max(max_concurrency + 2, 8),
+        )
+        self._client = httpx.AsyncClient(
+            base_url=f"{self._base_url}/",
+            headers=headers,
+            timeout=timeout,
+            limits=limits,
+            transport=transport,
+            trust_env=False,
+            follow_redirects=False,
+        )
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise BackendError("VllmBackend is closed")
+
+    def _sanitize_detail(self, raw: bytes) -> str:
+        detail = raw[:256].decode("utf-8", errors="replace").strip()
+        if self._api_key and self._api_key in detail:
+            detail = detail.replace(self._api_key, "[REDACTED]")
+        return detail
+
+    async def start(self) -> None:
+        """Verify vLLM readiness with a real short-audio transcription probe."""
+        self._ensure_open()
+        probe = Clip(
+            id=0,
+            start_sample=0,
+            end_sample=PROBE_SAMPLES,
+            pcm=np.zeros(PROBE_SAMPLES, dtype=np.float32),
+            language=None,
+        )
+        await self._decode_one(probe, timeout=self._probe_timeout)
+
+    async def healthy(self) -> bool:
+        """Lightweight liveness check that does not occupy the inference queue."""
+        if self._closed:
+            return False
+        try:
+            response = await self._client.get(HEALTH_PATH, timeout=self._health_timeout)
+        except httpx.HTTPError:
+            return False
+        return response.status_code == 200
+
+    async def decode_batch(self, clips: list[Clip]) -> list[Hypothesis]:
+        """Decode clips with bounded concurrency while strictly preserving input order."""
+        self._ensure_open()
+        if not clips:
+            return []
+
+        if len({clip.id for clip in clips}) != len(clips):
+            raise ValueError("Duplicate clip ids in decode_batch")
+
+        if len(clips) == 1:
+            clip = clips[0]
+            hyp = await self._decode_one(clip)
+            if hyp.id != clip.id:
+                raise BackendError(f"Clip id mismatch: expected {clip.id}, got {hyp.id}")
+            return [hyp]
+
+        results: list[Hypothesis | None] = [None] * len(clips)
+
+        async def _run_indexed(index: int, clip: Clip) -> None:
+            results[index] = await self._decode_one(clip)
+
+        tasks = [asyncio.create_task(_run_indexed(index, clip)) for index, clip in enumerate(clips)]
+        try:
+            await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
+        hypotheses: list[Hypothesis] = []
+        for clip, hyp in zip(clips, results, strict=True):
+            if hyp is None or hyp.id != clip.id:
+                raise BackendError(f"Clip id mismatch for clip {clip.id}")
+            hypotheses.append(hyp)
+        return hypotheses
+
+    async def _decode_one(
+        self,
+        clip: Clip,
+        *,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> Hypothesis:
+        self._ensure_open()
+        wav_bytes = _encode_wav_pcm16(clip.pcm)
+        data: dict[str, str] = {
+            "model": VLLM_MODEL,
+            "response_format": "json",
+        }
+        if clip.language is not None:
+            data["language"] = clip.language
+
+        files = {"file": ("clip.wav", wav_bytes, "audio/wav")}
+        request_kwargs: dict[str, object] = {"data": data, "files": files}
+        if timeout is not None:
+            request_kwargs["timeout"] = timeout
+
+        async with self._semaphore:
+            self._ensure_open()
+            try:
+                async with self._client.stream(
+                    "POST",
+                    TRANSCRIPTIONS_PATH,
+                    **request_kwargs,
+                ) as response:
+                    if response.status_code != 200:
+                        raw_err = await _read_error_snippet(response)
+                        detail = self._sanitize_detail(raw_err)
+                        suffix = f": {detail}" if detail else ""
+                        raise BackendError(
+                            f"vLLM transcription failed with HTTP {response.status_code}{suffix}"
+                        )
+                    body = await _read_limited_body(response, self._max_response_bytes)
+            except BackendError:
+                raise
+            except httpx.TimeoutException as exc:
+                raise BackendError("vLLM transcription timed out") from exc
+            except httpx.HTTPError as exc:
+                raise BackendError(f"vLLM HTTP request failed: {type(exc).__name__}") from exc
+
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise BackendError("vLLM returned invalid JSON payload") from exc
+
+        if not isinstance(payload, dict):
+            raise BackendError("vLLM response JSON must be an object")
+
+        text = payload.get("text")
+        if not isinstance(text, str):
+            raise BackendError('vLLM response JSON missing string "text" field')
+
+        finish_reason = _parse_finish_reason(payload.get("finish_reason"))
+        return Hypothesis(id=clip.id, text=text, finish_reason=finish_reason)
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        await self._client.aclose()
