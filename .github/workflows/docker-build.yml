@@ -1,7 +1,7 @@
 name: AsrServe 2.0 checks
 on:
   push:
-    branches: [refactor/cohere-v2]
+    branches: [refactor/cohere-v2, feat/cohere-v2-iluvatar]
   pull_request:
   workflow_dispatch:
 
@@ -18,9 +18,10 @@ jobs:
           python-version: '3.12'
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       - run: uv sync --locked
-      - run: uv run --no-sync ruff check app scripts tests start.py
+      - run: uv run --no-sync ruff check app worker scripts tests start.py
       - run: uv run --no-sync python -m pytest -q
       - run: docker compose config --quiet
+      - run: bash -n scripts/check_iluvatar_host.sh
       - run: docker build -t asrserve-v2-dev-api:ci .
       - name: Linux gateway must work offline without GPU packages
         run: |

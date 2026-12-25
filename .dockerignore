@@ -68,8 +68,9 @@ benchmark_results/
 *-poc/
 *-poc.*/
 
-# Exclude Mac-only MLX sources; keep only the MIT license notice needed by app/core
+# Exclude Mac-only MLX sources; keep LICENSE and pure-Python tokenizer for worker images
 vendor/*
 !vendor/cohere_mlx/
 vendor/cohere_mlx/*
 !vendor/cohere_mlx/LICENSE
+!vendor/cohere_mlx/tokenizer.py

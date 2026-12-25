@@ -16,15 +16,19 @@ uv run --no-sync python start.py
 
 打开 [本地转写页](http://127.0.0.1:18003/realtime)，可以上传文件、使用麦克风、复制定稿、导出 TXT。模型准备可断点续传；第二次启动无需联网。不要把 1.x 的 `.env` 或权重复制过来。
 
-## Linux NVIDIA
+## Linux 天数智芯 CoreX（`ivcore11` · 天垓 150 / 智铠 100 / 智铠 50）
+
+本分支（`feat/cohere-v2-iluvatar`）基于 `refactor/cohere-v2` 基线适配天数智芯 `ivcore11` 通用 GPU（`BI-V150`、`MR-V100`、`MR-V50`）。网关容器保持纯 Python + FFmpeg 零异构依赖，内部推理容器基于 CoreX PyTorch 与可选 `ixformer` 算子直接运行原版 BF16 2B 权重（规避 `vllm-iluvatar` 锁定 `vLLM 0.31` 尚未收录 v2 模型的版本断代，并内置 `ivcore11` 架构防乱码校验）：
 
 ```bash
+python3 -m scripts.prepare_models --download-only
+./scripts/check_iluvatar_host.sh
 docker compose config --quiet
 docker compose up -d --build
-docker compose logs -f cohere-vllm api
+docker compose logs -f cohere-iluvatar api
 ```
 
-Compose 只发布 `127.0.0.1:18003`，模型容器不暴露宿主端口。需要 NVIDIA Container Toolkit。也可把网关指向已有的、使用 `cohere` 为服务名的私有 Cohere vLLM 实例。详见 [部署、鉴权和离线准备](docs/deployment.md)。
+Compose 只发布 `127.0.0.1:18003`，推理容器 `cohere-iluvatar` 不暴露宿主端口，宿主机 CoreX 运行库采用 `create_host_path: false` 安全挂载。详见 [天数智芯 ivcore11 部署说明](docs/deployment-iluvatar.md) 与 [通用部署说明](docs/deployment.md)。
 
 ## 文件转写
 

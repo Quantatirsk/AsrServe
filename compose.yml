@@ -1,45 +1,70 @@
-name: asrserve-v2-dev
+name: asrserve-v2-iluvatar
 
 services:
-  cohere-vllm:
-    image: vllm/vllm-openai:cohere-asr-v2@sha256:e9017cae8e0c7ef40f68fe4dd811b355a327fb88bf5d0449b9e6d5f4b3480901
+  cohere-iluvatar:
+    build:
+      context: .
+      dockerfile: Dockerfile.iluvatar
+      args:
+        COREX_BASE_IMAGE: "${COREX_BASE_IMAGE:-dev-community-acr-registry.cn-shanghai.cr.aliyuncs.com/dev-community/vllm-iluvatar:0.31.0-corex5.0.0}"
+    image: asrserve-v2-iluvatar-worker:local
     init: true
     restart: unless-stopped
-    shm_size: ${VLLM_SHM_SIZE:-4gb}
+    ipc: host
+    privileged: true
     stop_grace_period: 60s
     environment:
-      VLLM_USE_V2_MODEL_RUNNER: "1"
-      VLLM_NO_USAGE_STATS: "1"
+      WORKER_ACCELERATOR: iluvatar
+      WORKER_HOST: 0.0.0.0
+      WORKER_PORT: "8000"
+      WORKER_MAX_BATCH_SIZE: "${WORKER_MAX_BATCH_SIZE:-8}"
+      WORKER_BATCH_WINDOW_MS: "${WORKER_BATCH_WINDOW_MS:-8.0}"
+      WORKER_MAX_QUEUE: "${WORKER_MAX_QUEUE:-64}"
       VLLM_API_KEY: "${VLLM_API_KEY:-}"
-      VLLM_MAX_AUDIO_PREPROCESS_WORKERS: "${VLLM_MAX_AUDIO_PREPROCESS_WORKERS:-3}"
-      HF_HOME: /root/.cache/huggingface
-      HF_HUB_DISABLE_PROGRESS_BARS: "1"
-      HF_HUB_OFFLINE: "${HF_HUB_OFFLINE:-0}"
-      HF_ENDPOINT: "${HF_ENDPOINT:-https://huggingface.co}"
-    command:
-      - CohereLabs/cohere-transcribe-2.0-vllm
-      - --revision
-      - faabecdb2427a8a7d2ea1715927cb8cf8caf4f25
-      - --served-model-name
-      - cohere
-      - --trust-remote-code
-      - --host
-      - 0.0.0.0
-      - --port
-      - "8000"
-      - --max-num-seqs
-      - "${VLLM_MAX_NUM_SEQS:-32}"
-      - --gpu-memory-utilization
-      - "${VLLM_GPU_MEMORY_UTILIZATION:-0.80}"
+      CUDA_VISIBLE_DEVICES: "${ILUVATAR_GPU:-0}"
+      ILUVATAR_GPU: "0"
+      ILUVATAR_DEVICE: "cuda:0"
+      COREX_ARCH: ivcore11
+      TORCH_CUDA_ARCH_LIST: ivcore11
+      ILUVATAR_EXPECTED_ARCH: "${ILUVATAR_EXPECTED_ARCH:-ivcore11}"
+      ILUVATAR_USE_IXFORMER_FA: "${ILUVATAR_USE_IXFORMER_FA:-1}"
+      OMP_NUM_THREADS: "${OMP_NUM_THREADS:-4}"
+      OPENBLAS_NUM_THREADS: "${OPENBLAS_NUM_THREADS:-4}"
+      COHERE_MODEL_DIR: /app/models/e7a14c47621a0b2f905fe22e42f601ac0e218201
     volumes:
-      - cohere_vllm_cache:/root/.cache/huggingface
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              device_ids: ["${ASR_GPU:-0}"]
-              capabilities: [gpu]
+      - type: bind
+        source: ./models
+        target: /app/models
+        read_only: true
+      - type: bind
+        source: /usr/local/corex/lib64/libcuda.so
+        target: /usr/local/corex/lib64/libcuda.so
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /usr/local/corex/lib64/libcuda.so.1
+        target: /usr/local/corex/lib64/libcuda.so.1
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /usr/local/corex/lib64/libixml.so
+        target: /usr/local/corex/lib64/libixml.so
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /usr/local/corex/bin/ixsmi
+        target: /usr/local/corex/bin/ixsmi
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /dev
+        target: /dev
+        bind:
+          create_host_path: false
     healthcheck:
       test:
         [
@@ -50,25 +75,25 @@ services:
         ]
       interval: 15s
       timeout: 5s
-      retries: 20
-      start_period: 120s
+      retries: 12
+      start_period: 180s
 
   api:
     build:
       context: .
       dockerfile: Dockerfile
-    image: asrserve-v2-dev-api:local
+    image: asrserve-v2-iluvatar-api:local
     init: true
     restart: unless-stopped
     stop_grace_period: 30s
     ports:
       - "127.0.0.1:18003:18003"
     depends_on:
-      cohere-vllm:
+      cohere-iluvatar:
         condition: service_healthy
     environment:
       ASR_BACKEND: vllm
-      VLLM_URL: http://cohere-vllm:8000
+      VLLM_URL: http://cohere-iluvatar:8000
       VLLM_API_KEY: "${VLLM_API_KEY:-}"
       HOST: 0.0.0.0
       PORT: "18003"
@@ -85,6 +110,3 @@ services:
       timeout: 5s
       retries: 3
       start_period: 60s
-
-volumes:
-  cohere_vllm_cache:
