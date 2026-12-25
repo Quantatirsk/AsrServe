@@ -113,6 +113,9 @@ class AscendTorchOps:
         return out
 
     def synchronize(self) -> None:
+        dev_type = getattr(self.device, "type", None)
+        if dev_type is not None and dev_type != "npu":
+            return
         npu = getattr(self.torch_mod, "npu", None)
         if npu is not None and callable(getattr(npu, "synchronize", None)):
             npu.synchronize(self.device)
