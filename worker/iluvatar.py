@@ -170,6 +170,9 @@ class IluvatarTorchOps:
         return out
 
     def synchronize(self) -> None:
+        dev_type = getattr(self.device, "type", None)
+        if dev_type is not None and dev_type != "cuda":
+            return
         cuda_ns = getattr(self.torch_mod, "cuda", None)
         if cuda_ns is not None and cuda_ns.is_available():
             cuda_ns.synchronize(self.device)
