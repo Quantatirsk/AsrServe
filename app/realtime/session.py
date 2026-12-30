@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections import deque
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -19,6 +21,7 @@ from app.backends.protocol import (
     Hypothesis,
     parse_language,
 )
+from app.diarization.protocol import Diarizer, DiarizerStream
 
 from .endpoint import EndpointConfig, EnergyEndpoint, FrozenSegment
 from .events import (
@@ -29,8 +32,11 @@ from .events import (
     PartialEvent,
     RealtimeEvent,
     SessionMetrics,
+    SpeakerEvent,
     join_delta,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class SchedulerProtocol(Protocol):
@@ -118,10 +124,15 @@ class _TurnState:
     turn_text: str = ""
     finished: bool = False
     error: Exception | None = None
+    diarizer_stream: DiarizerStream | None = None
+    diarizer_failed: bool = False
+    pending_speaker_labels: dict[int, str | None] = field(default_factory=dict)
+    awaiting_speaker_segments: deque[int] = field(default_factory=deque)
+    emitted_speaker_segments: set[int] = field(default_factory=set)
 
 
 class RealtimeSession:
-    """Coalescing preview + strictly ordered finalization state machine."""
+    """Coalescing preview + strictly ordered finalization + best-effort speaker labeling."""
 
     def __init__(
         self,
@@ -129,9 +140,11 @@ class RealtimeSession:
         *,
         language: str | None = None,
         config: RealtimeConfig | None = None,
+        diarizer: Diarizer | None = None,
     ):
         self.scheduler = scheduler
         self.config = config or RealtimeConfig()
+        self._diarizer = diarizer
         self._language: str | None = parse_language(language)
         self._endpoint = EnergyEndpoint(self.config.endpoint)
         self._events: asyncio.Queue[RealtimeEvent] = asyncio.Queue()
@@ -187,6 +200,62 @@ class RealtimeSession:
     def _emit(self, event: RealtimeEvent) -> None:
         if not self._closed:
             self._events.put_nowait(event)
+
+    def _ensure_diarizer_stream(self, turn: _TurnState) -> DiarizerStream | None:
+        if self._diarizer is None or turn.diarizer_failed:
+            return None
+        if turn.diarizer_stream is None:
+            try:
+                turn.diarizer_stream = self._diarizer.open_stream()
+            except Exception:
+                logger.warning(
+                    "Failed to open realtime diarizer stream; continuing without speakers"
+                )
+                turn.diarizer_failed = True
+                return None
+        return turn.diarizer_stream
+
+    def _drain_ready_speakers(self, turn: _TurnState, *, force_default: bool = False) -> None:
+        if self._turn is not turn or turn.error is not None:
+            return
+        if turn.diarizer_stream is not None:
+            try:
+                for seg_id, speaker in turn.diarizer_stream.drain_ready():
+                    turn.pending_speaker_labels[seg_id] = speaker
+            except Exception:
+                logger.warning("Failed draining diarizer labels; degrading remaining labels")
+                turn.diarizer_failed = True
+
+        remaining: deque[int] = deque()
+        while turn.awaiting_speaker_segments:
+            seg_id = turn.awaiting_speaker_segments.popleft()
+            if seg_id in turn.emitted_speaker_segments:
+                turn.pending_speaker_labels.pop(seg_id, None)
+                continue
+            if seg_id in turn.pending_speaker_labels:
+                speaker = turn.pending_speaker_labels.pop(seg_id)
+                turn.emitted_speaker_segments.add(seg_id)
+                self._emit(
+                    SpeakerEvent(
+                        generation=turn.generation,
+                        turn_id=turn.turn_id,
+                        segment_id=seg_id,
+                        speaker=speaker,
+                    )
+                )
+            elif force_default or turn.diarizer_failed:
+                turn.emitted_speaker_segments.add(seg_id)
+                self._emit(
+                    SpeakerEvent(
+                        generation=turn.generation,
+                        turn_id=turn.turn_id,
+                        segment_id=seg_id,
+                        speaker=None,
+                    )
+                )
+            else:
+                remaining.append(seg_id)
+        turn.awaiting_speaker_segments = remaining
 
     def _purge_stale_events(self, valid_generation: int) -> None:
         kept: list[RealtimeEvent] = []
@@ -384,7 +453,7 @@ class RealtimeSession:
             else:
                 self.metrics.preview_dropped_stale += 1
 
-    def _enqueue_final(self, turn: _TurnState, segment: FrozenSegment) -> None:
+    async def _enqueue_final(self, turn: _TurnState, segment: FrozenSegment) -> None:
         if len(segment.pcm) == 0:
             return
         if len(segment.pcm) > MAX_SAMPLES:
@@ -411,6 +480,14 @@ class RealtimeSession:
         if turn.preview_task is not None:
             self._retire_task(turn.preview_task)
             turn.preview_task = None
+
+        dstream = self._ensure_diarizer_stream(turn)
+        if dstream is not None:
+            try:
+                await dstream.track(seg_id, segment.start_sample, segment.end_sample)
+            except Exception:
+                logger.warning("Failed tracking utterance on diarizer; degrading")
+                turn.diarizer_failed = True
 
         turn.frozen_order.append(seg_id)
         turn.queued_final_count += 1
@@ -502,18 +579,23 @@ class RealtimeSession:
                         text=outcome.text,
                     )
                 )
-            elif seg_id in turn.emitted_partial_segments:
-                # Clear previously displayed draft if final audio decoded to empty.
-                self._emit(
-                    FinalEvent(
-                        generation=turn.generation,
-                        turn_id=turn.turn_id,
-                        segment_id=seg_id,
-                        start_sample=outcome.start_sample,
-                        end_sample=outcome.end_sample,
-                        text="",
+                if self._diarizer is not None:
+                    turn.awaiting_speaker_segments.append(seg_id)
+                    self._drain_ready_speakers(turn)
+            else:
+                turn.pending_speaker_labels.pop(seg_id, None)
+                if seg_id in turn.emitted_partial_segments:
+                    # Clear previously displayed draft if final audio decoded to empty.
+                    self._emit(
+                        FinalEvent(
+                            generation=turn.generation,
+                            turn_id=turn.turn_id,
+                            segment_id=seg_id,
+                            start_sample=outcome.start_sample,
+                            end_sample=outcome.end_sample,
+                            text="",
+                        )
                     )
-                )
 
     async def push_audio(self, pcm: np.ndarray) -> None:
         """Feed 16 kHz mono float32 PCM samples into the active turn."""
@@ -539,9 +621,20 @@ class RealtimeSession:
         self.metrics.audio_samples_received += len(arr)
         turn.turn_samples += len(arr)
 
+        dstream = self._ensure_diarizer_stream(turn)
+        if dstream is not None:
+            try:
+                await dstream.feed(arr)
+            except Exception:
+                logger.warning("Realtime diarizer feed failed; continuing without speakers")
+                turn.diarizer_failed = True
+
         frozen_segments = self._endpoint.push(arr)
         for seg in frozen_segments:
-            self._enqueue_final(turn, seg)
+            await self._enqueue_final(turn, seg)
+
+        if self._diarizer is not None:
+            self._drain_ready_speakers(turn)
 
         if self._endpoint.in_speech:
             if turn.active_segment_id is None:
@@ -551,7 +644,7 @@ class RealtimeSession:
             self._schedule_preview_if_due(turn)
 
     async def finish_turn(self) -> str:
-        """Flush tail audio, drain all final decodes in order, and emit DoneEvent."""
+        """Flush tail audio, drain finals and speaker labels in order, then emit DoneEvent."""
         if self._closed:
             raise RuntimeError("RealtimeSession is closed")
         turn = self._turn
@@ -568,7 +661,7 @@ class RealtimeSession:
 
         tail_segments = self._endpoint.flush()
         for seg in tail_segments:
-            self._enqueue_final(turn, seg)
+            await self._enqueue_final(turn, seg)
 
         # Wait until every final task belonging to this turn completes.
         while turn.final_tasks and self._turn is turn and turn.error is None:
@@ -580,6 +673,18 @@ class RealtimeSession:
         self._drain_ready_finals(turn)
         if turn.error is not None:
             raise turn.error
+
+        if turn.diarizer_stream is not None:
+            try:
+                final_labels = await turn.diarizer_stream.finish()
+                for seg_id, speaker in final_labels:
+                    turn.pending_speaker_labels[seg_id] = speaker
+            except Exception:
+                logger.warning("Realtime diarizer finish failed; degrading remaining labels")
+                turn.diarizer_failed = True
+            self._drain_ready_speakers(turn, force_default=True)
+        elif self._diarizer is not None and turn.awaiting_speaker_segments:
+            self._drain_ready_speakers(turn, force_default=True)
 
         self._emit(
             DoneEvent(
@@ -603,6 +708,10 @@ class RealtimeSession:
             self._retire_task(task)
         old.final_tasks.clear()
         old.pending_preview = None
+        if old.diarizer_stream is not None:
+            with suppress(Exception):
+                await old.diarizer_stream.close()
+            old.diarizer_stream = None
         self._purge_stale_events(self._generation)
 
     async def start_next_turn(self) -> None:
@@ -630,6 +739,11 @@ class RealtimeSession:
         for task in list(self._dying_tasks):
             task.cancel()
             tasks.append(task)
+
+        if old.diarizer_stream is not None:
+            with suppress(Exception):
+                await old.diarizer_stream.close()
+            old.diarizer_stream = None
 
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)

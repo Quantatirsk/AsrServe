@@ -31,7 +31,7 @@ SEND_TIMEOUT_S = 5.0
 MAX_HANDSHAKE_BYTES = 4096
 MAX_FRAME_BYTES = RATE * 2 * 10  # Up to 10 s of 16 kHz PCM16 per WS frame.
 
-_ALLOWED_HANDSHAKE_KEYS = frozenset({"language", "api_key"})
+_ALLOWED_HANDSHAKE_KEYS = frozenset({"language", "api_key", "enable_speaker_diarization"})
 _UNSUPPORTED_KEYS = frozenset(
     {
         "context",
@@ -42,14 +42,13 @@ _UNSUPPORTED_KEYS = frozenset(
         "languages",
         "timestamp_granularities",
         "word_timestamps",
-        "enable_speaker_diarization",
         "alignment_mode",
         "model",
     }
 )
 
 
-def _parse_handshake(raw: str) -> tuple[str | None, str | None]:
+def _parse_handshake(raw: str) -> tuple[str | None, str | None, bool | None]:
     if len(raw.encode("utf-8")) > MAX_HANDSHAKE_BYTES:
         raise StreamProtocolError("invalid_config", "Handshake message exceeds size limit")
     try:
@@ -61,21 +60,18 @@ def _parse_handshake(raw: str) -> tuple[str | None, str | None]:
 
     if not isinstance(payload, dict):
         raise StreamProtocolError(
-            "invalid_config", "Handshake must be a JSON object ({} or {language, api_key})"
+            "invalid_config",
+            "Handshake must be a JSON object ({} or {language, api_key, enable_speaker_diarization})",
         )
 
     unknown = sorted(set(payload.keys()) - _ALLOWED_HANDSHAKE_KEYS)
     if unknown:
         removed = [k for k in unknown if k in _UNSUPPORTED_KEYS]
-        hint = (
-            " Prompts, hotwords, diarization and alignment options are not supported."
-            if removed
-            else ""
-        )
+        hint = " Prompts, hotwords and word alignment options are not supported." if removed else ""
         raise StreamProtocolError(
             "invalid_config",
             f"Unsupported handshake field(s): {', '.join(unknown)}. "
-            f"Only optional 'language' and 'api_key' are accepted.{hint}",
+            f"Only optional 'language', 'api_key' and 'enable_speaker_diarization' are accepted.{hint}",
         )
 
     raw_api_key = payload.get("api_key")
@@ -86,12 +82,18 @@ def _parse_handshake(raw: str) -> tuple[str | None, str | None]:
     if raw_language is not None and not isinstance(raw_language, str):
         raise StreamProtocolError("invalid_config", "'language' must be a string or null")
 
+    raw_diarization = payload.get("enable_speaker_diarization")
+    if raw_diarization is not None and not isinstance(raw_diarization, bool):
+        raise StreamProtocolError(
+            "invalid_config", "'enable_speaker_diarization' must be a boolean or null"
+        )
+
     try:
         language = parse_language(raw_language)
     except ValueError as exc:
         raise StreamProtocolError("invalid_config", str(exc)) from exc
 
-    return language, raw_api_key
+    return language, raw_api_key, raw_diarization
 
 
 async def _try_acquire_slot(sem: asyncio.Semaphore | None) -> bool:
@@ -132,7 +134,7 @@ async def stream(ws: WebSocket) -> None:
                 "invalid_config",
                 "First message must be a JSON handshake ({} or {language, api_key})",
             )
-        language, api_key = _parse_handshake(text)
+        language, api_key, want_diarization = _parse_handshake(text)
 
         # 2. Authenticate via host-provided synchronous check_socket.
         try:
@@ -160,12 +162,28 @@ async def stream(ws: WebSocket) -> None:
         if scheduler is None:
             raise BackendError("Inference scheduler is not configured")
 
+        app_diarizer = getattr(ws.app.state, "diarizer", None)
+        active_diarizer = (
+            app_diarizer if (app_diarizer is not None and want_diarization is not False) else None
+        )
+
         config: RealtimeConfig | None = getattr(ws.app.state, "realtime_config", None)
-        session = RealtimeSession(scheduler, language=language, config=config)
+        session = RealtimeSession(
+            scheduler,
+            language=language,
+            config=config,
+            diarizer=active_diarizer,
+        )
 
         # 4. Signal readiness.
         await asyncio.wait_for(
-            ws.send_json({"type": "ready", "sample_rate": RATE}),
+            ws.send_json(
+                {
+                    "type": "ready",
+                    "sample_rate": RATE,
+                    "diarization": active_diarizer is not None,
+                }
+            ),
             SEND_TIMEOUT_S,
         )
 

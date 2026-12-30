@@ -1,4 +1,4 @@
-"""AsrServe 2.0 quasi-realtime endpointing and session state machine."""
+"""AsrServe quasi-realtime endpointing and session state machine."""
 
 from .endpoint import EndpointConfig, EnergyEndpoint, FrozenSegment
 from .events import (
@@ -9,6 +9,7 @@ from .events import (
     PartialEvent,
     RealtimeEvent,
     SessionMetrics,
+    SpeakerEvent,
     StreamProtocolError,
     join_delta,
     pcm16_bytes_to_float32,
@@ -29,6 +30,7 @@ __all__ = [
     "RealtimeSession",
     "SchedulerProtocol",
     "SessionMetrics",
+    "SpeakerEvent",
     "StreamProtocolError",
     "join_delta",
     "pcm16_bytes_to_float32",

@@ -88,6 +88,7 @@ def test_minimal_and_discovery(client):
         "model",
         "language",
         "response_format",
+        "enable_speaker_diarization",
     }
     model.ready = False
     assert conn.get("/health").status_code == 503
