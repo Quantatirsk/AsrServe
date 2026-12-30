@@ -8,7 +8,7 @@
 
 | 服务 | 镜像 / 启动命令 | 职责与依赖 |
 | --- | --- | --- |
-| `api`（默认 `127.0.0.1:18003`，可通过 `API_BIND_ADDR` 覆盖） | `asrserve-iluvatar:local` / `python3 start.py` | 网关（FFmpeg 多格式解码、16 kHz 重采样、自适应切段、准实时状态机、多 Worker 负载均衡）+ **进程内 CPU Nemotron 说话人分离**（`CUDA_VISIBLE_DEVICES=""`，不挂载 GPU，设 `init: false` 兼容宿主机仅 root 可执行的 `docker-init`） |
+| `api`（默认 `127.0.0.1:18003`，可通过 `API_BIND_ADDR` 覆盖） | `asrserve-iluvatar:local` / `python3 start.py` | 网关（FFmpeg 多格式解码、16 kHz 重采样、自适应切段、准实时状态机、多 Worker 负载均衡）+ **进程内 CPU Nemotron 说话人分离**（`user: "65534:65534"`、`entrypoint: []`、`HOME=/tmp`、`CUDA_VISIBLE_DEVICES=""`，不挂载 GPU，设 `init: false` 兼容宿主机仅 root 可执行的 `docker-init`） |
 | `worker-0` / `worker-1`（仅内网 `:8000`） | `asrserve-iluvatar:local` / `python3 -m worker.server` | 基于宿主机配套的 CoreX PyTorch / `vllm-iluvatar` 镜像，分别通过 `CUDA_VISIBLE_DEVICES=${ILUVATAR_GPU_0}` 与 `${ILUVATAR_GPU_1}` 绑定两张物理卡（容器内逻辑编号均为 `cuda:0`），直接通过 `safetensors` + 纯 Python 分词器加载原版 Cohere 2B BF16 权重 |
 
 ### 针对天数 `ivcore11` 的专门保护与优化

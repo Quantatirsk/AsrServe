@@ -98,8 +98,10 @@ services:
   api:
     image: asrserve-iluvatar:local
     pull_policy: never
+    entrypoint: []
     command: ["python3", "start.py"]
-    # 兼容宿主机 docker-init 仅 root 可执行的环境；网关容器不挂载 GPU，在 CPU 上运行 Nemotron 分人。
+    user: "65534:65534"
+    # 兼容宿主机 docker-init 仅 root 可执行的环境；网关容器不挂载 GPU，以非 root 在 CPU 上运行 Nemotron 分人。
     init: false
     restart: unless-stopped
     stop_grace_period: 30s
@@ -116,12 +118,13 @@ services:
         target: /app/models
         read_only: true
     environment:
+      HOME: /tmp
       CUDA_VISIBLE_DEVICES: ""
       ASR_BACKEND: vllm
       VLLM_URL: "${VLLM_URL:-http://worker-0:8000,http://worker-1:8000}"
       VLLM_API_KEY: "${VLLM_API_KEY:-}"
       VLLM_MAX_CONCURRENCY: "${VLLM_MAX_CONCURRENCY:-32}"
-      DIARIZER_MODEL_DIR: "${DIARIZER_MODEL_DIR:-/app/models/nemotron-3-diarization}"
+      DIARIZER_MODEL_DIR: "${DIARIZER_MODEL_DIR-/app/models/nemotron-3-diarization}"
       DIARIZER_DEVICE: "${DIARIZER_DEVICE:-cpu}"
       DIARIZER_ATTN_IMPL: "${DIARIZER_ATTN_IMPL:-sdpa}"
       DIARIZER_STREAMING_MODE: "${DIARIZER_STREAMING_MODE:-low_latency}"
