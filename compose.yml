@@ -1,24 +1,19 @@
-name: asrserve-v2-ascend
+# AsrServe 2.0 / Ascend 910B (Linux ARM64). 使用预构建/离线导入镜像，不构建、不拉取。
+# 两个 Worker 各绑定一张物理卡；默认 0 / 1，可用 ASCEND_NPU_0 / ASCEND_NPU_1 覆盖（如 6 / 7）。
+# 注意：容器内的 npu:0 是单卡透传后的逻辑编号，不是宿主机卡号。
+# 如需从源码构建镜像，请配合 compose.build.yml：
+#   docker compose -f compose.yml -f compose.build.yml up -d --build
+name: asrserve-ascend-2npu
 
-# Dedicated 2-card Huawei Ascend 910B (aarch64) high-utilization deployment on NPU 6 & NPU 7.
-# Runs 2 independent worker replicas per card (4 total replicas) to overlap CPU Mel/HTTP I/O
-# with NPU AICore compute while keeping HBM usage safe (~17-20 GiB/card, fits 32 GB & 64 GB 910B).
-# On 64 GB 910B2/B3 cards you can optionally add a 3rd replica per card (6c / 7c) and append them
-# to api.environment.VLLM_URL to push HBM to ~28 GiB/card.
-
-x-ascend-worker: &ascend-worker
+x-worker: &worker
   platform: linux/arm64
-  build:
-    context: .
-    dockerfile: Dockerfile.ascend
-    args:
-      VLLM_ASCEND_IMAGE: "${VLLM_ASCEND_IMAGE:-quay.io/ascend/vllm-ascend:v0.30.0.post2@sha256:8be1ea4d2f0774a003aae5925a9b7a41af53e8df630e3791214c6cd41c4ab838}"
   image: asrserve-v2-ascend-worker:local
+  pull_policy: never
   init: true
   restart: unless-stopped
   shm_size: "${ASCEND_SHM_SIZE:-8gb}"
   stop_grace_period: 60s
-  environment: &ascend-worker-env
+  environment:
     WORKER_ACCELERATOR: ascend
     WORKER_HOST: 0.0.0.0
     WORKER_PORT: "8000"
@@ -26,113 +21,102 @@ x-ascend-worker: &ascend-worker
     WORKER_BATCH_WINDOW_MS: "${WORKER_BATCH_WINDOW_MS:-10.0}"
     WORKER_MAX_QUEUE: "${WORKER_MAX_QUEUE:-128}"
     VLLM_API_KEY: "${VLLM_API_KEY:-}"
-    # Inside each container only ONE physical /dev/davinciN is mounted, so CANN indexes it as 0.
     ASCEND_RT_VISIBLE_DEVICES: "0"
     ASCEND_DEVICE: "npu:0"
     ASCEND_REQUIRE_AARCH64: "1"
     ASCEND_LAUNCH_BLOCKING: "0"
     TASK_QUEUE_ENABLE: "${TASK_QUEUE_ENABLE:-2}"
-    PYTORCH_NPU_ALLOC_CONF: "${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True,max_split_size_mb:256}"
-    HCCL_OP_EXPANSION_MODE: "AIV"
+    # 不要同时启用 expandable_segments 和 max_split_size_mb。
+    PYTORCH_NPU_ALLOC_CONF: "${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True}"
+    HCCL_OP_EXPANSION_MODE: AIV
     CPU_AFFINITY_CONF: "1"
     OMP_NUM_THREADS: "${OMP_NUM_THREADS:-4}"
     OPENBLAS_NUM_THREADS: "${OPENBLAS_NUM_THREADS:-4}"
-    COHERE_MODEL_DIR: /app/models/e7a14c47621a0b2f905fe22e42f601ac0e218201
+    COHERE_MODEL_DIR: "/app/models/${ASRSERVE_MODEL_SUBDIR:-e7a14c47621a0b2f905fe22e42f601ac0e218201}"
   volumes:
-    - ./models:/app/models:ro
+    - "${ASRSERVE_MODELS_DIR:-./models}:/app/models:ro"
     - /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro
     - /usr/local/dcmi:/usr/local/dcmi:ro
     - /usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro
   healthcheck:
     test:
-      [
-        "CMD",
-        "python3",
-        "-c",
-        "import sys, urllib.request; opener = urllib.request.build_opener(urllib.request.ProxyHandler({})); resp = opener.open('http://127.0.0.1:8000/health', timeout=4); sys.exit(0 if resp.status == 200 else 1)",
-      ]
+      - CMD
+      - python3
+      - -c
+      - >-
+        import urllib.request;
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}));
+        raise SystemExit(0 if opener.open('http://127.0.0.1:8000/health', timeout=4).status == 200 else 1)
     interval: 15s
     timeout: 5s
     retries: 16
     start_period: 240s
 
 services:
-  # --- NPU Card 6 (2 dedicated replicas) ---
-  cohere-ascend-6a:
-    <<: *ascend-worker
+  worker-0:
+    <<: *worker
     devices:
-      - "/dev/davinci${ASCEND_NPU_A:-6}:/dev/davinci${ASCEND_NPU_A:-6}"
+      - "/dev/davinci${ASCEND_NPU_0:-0}:/dev/davinci${ASCEND_NPU_0:-0}"
       - /dev/davinci_manager
       - /dev/devmm_svm
       - /dev/hisi_hdc
 
-  cohere-ascend-6b:
-    <<: *ascend-worker
+  worker-1:
+    <<: *worker
     devices:
-      - "/dev/davinci${ASCEND_NPU_A:-6}:/dev/davinci${ASCEND_NPU_A:-6}"
+      - "/dev/davinci${ASCEND_NPU_1:-1}:/dev/davinci${ASCEND_NPU_1:-1}"
       - /dev/davinci_manager
       - /dev/devmm_svm
       - /dev/hisi_hdc
 
-  # --- NPU Card 7 (2 dedicated replicas) ---
-  cohere-ascend-7a:
-    <<: *ascend-worker
-    devices:
-      - "/dev/davinci${ASCEND_NPU_B:-7}:/dev/davinci${ASCEND_NPU_B:-7}"
-      - /dev/davinci_manager
-      - /dev/devmm_svm
-      - /dev/hisi_hdc
-
-  cohere-ascend-7b:
-    <<: *ascend-worker
-    devices:
-      - "/dev/davinci${ASCEND_NPU_B:-7}:/dev/davinci${ASCEND_NPU_B:-7}"
-      - /dev/davinci_manager
-      - /dev/devmm_svm
-      - /dev/hisi_hdc
-
-  # --- Hardware-agnostic FastAPI Gateway (load-balanced across all 4 workers on NPU 6 & 7) ---
   api:
     platform: linux/arm64
-    build:
-      context: .
-      dockerfile: Dockerfile
     image: asrserve-v2-ascend-api:local
-    init: true
+    pull_policy: never
+    # 兼容宿主机 docker-init 仅 root 可执行的环境；API 镜像仍以非 root 用户运行。
+    init: false
     restart: unless-stopped
     stop_grace_period: 30s
     ports:
-      - "${API_BIND_ADDR:-0.0.0.0}:${PORT:-18003}:18003"
+      - "${API_BIND_ADDR:-127.0.0.1}:${PORT:-18003}:18003"
     depends_on:
-      cohere-ascend-6a:
+      worker-0:
         condition: service_healthy
-      cohere-ascend-6b:
-        condition: service_healthy
-      cohere-ascend-7a:
-        condition: service_healthy
-      cohere-ascend-7b:
+      worker-1:
         condition: service_healthy
     environment:
       ASR_BACKEND: vllm
-      VLLM_URL: "${VLLM_URL:-http://cohere-ascend-6a:8000,http://cohere-ascend-6b:8000,http://cohere-ascend-7a:8000,http://cohere-ascend-7b:8000}"
+      VLLM_URL: "${VLLM_URL:-http://worker-0:8000,http://worker-1:8000}"
       VLLM_API_KEY: "${VLLM_API_KEY:-}"
-      VLLM_MAX_CONCURRENCY: "${VLLM_MAX_CONCURRENCY:-64}"
-      ASR_SCHEDULER_WORKERS: "${ASR_SCHEDULER_WORKERS:-32}"
-      ASR_SCHEDULER_CAPACITY: "${ASR_SCHEDULER_CAPACITY:-256}"
-      ASR_MAX_FILE_SLOTS: "${ASR_MAX_FILE_SLOTS:-32}"
-      ASR_MAX_STREAM_SLOTS: "${ASR_MAX_STREAM_SLOTS:-32}"
+      VLLM_MAX_CONCURRENCY: "${VLLM_MAX_CONCURRENCY:-32}"
+      ASR_SCHEDULER_WORKERS: "${ASR_SCHEDULER_WORKERS:-16}"
+      ASR_SCHEDULER_CAPACITY: "${ASR_SCHEDULER_CAPACITY:-128}"
+      ASR_MAX_FILE_SLOTS: "${ASR_MAX_FILE_SLOTS:-16}"
+      ASR_MAX_STREAM_SLOTS: "${ASR_MAX_STREAM_SLOTS:-16}"
       HOST: 0.0.0.0
       PORT: "18003"
       API_KEY: "${API_KEY:-}"
     healthcheck:
       test:
-        [
-          "CMD",
-          "python",
-          "-c",
-          "import os, sys, urllib.request; port = os.environ.get('PORT', '18003'); key = os.environ.get('API_KEY', '').strip(); headers = {'Authorization': f'Bearer {key}'} if key else {}; req = urllib.request.Request(f'http://127.0.0.1:{port}/health', headers=headers); opener = urllib.request.build_opener(urllib.request.ProxyHandler({})); resp = opener.open(req, timeout=4); sys.exit(0 if resp.status == 200 else 1)",
-        ]
+        - CMD
+        - python
+        - -c
+        - >-
+          import os, urllib.request;
+          key = os.environ.get('API_KEY', '').strip();
+          headers = {'Authorization': f'Bearer {key}'} if key else {};
+          req = urllib.request.Request('http://127.0.0.1:18003/health', headers=headers);
+          opener = urllib.request.build_opener(urllib.request.ProxyHandler({}));
+          raise SystemExit(0 if opener.open(req, timeout=4).status == 200 else 1)
       interval: 15s
       timeout: 5s
       retries: 3
       start_period: 60s
+
+networks:
+  default:
+    driver: bridge
+    ipam:
+      config:
+        # 默认由 Docker 分配；地址池耗尽时指定宿主机上的空闲 CIDR。
+        - subnet: "${ASRSERVE_2NPU_SUBNET:-}"
