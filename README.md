@@ -44,15 +44,17 @@ curl -f http://127.0.0.1:18003/v1/audio/transcriptions \
 - `language`：省略或 `auto` 自动识别，或者指定 `ar de el en es fr it ja ko nl pl pt vi zh` 之一。短音频建议显式指定。
 - `response_format`：`json`、`verbose_json`、`text`、`srt`、`vtt`。`verbose_json` 返回秒数 `duration`、`segments[{id,start,end,text}]`，仅在显式指定语言时返回 `language`。时间轴取自实际音频切点，不代表逐词精度。字幕使用最长 10 秒的短段，普通文本最长 30 秒，分段不同可能导致识别文字不同。
 - `model`：仅为 SDK 保留，唯一合法值 `cohere-transcribe-2.0`，可由 `GET /v1/models` 查询。
+- `enable_speaker_diarization`：可选布尔值（默认 `false`）。启用后由独立 CPU Nemotron 服务先做说话人分离并按换人点切段转写，`verbose_json` 返回每段 `speaker` 及原始 `speaker_segments`（未配置 `DIARIZER_URL` / `DIARIZER_MODEL_DIR` 时返回 503）。
 
-不支持 `audio_address`、`prompt`、`hotwords`、`temperature`、`word_timestamps`、`timestamp_granularities[]`、`enable_speaker_diarization` 等历史字段。未知或重复字段返回 400；超限 413、满载 429、推理失败 502。没有 HTTP 心跳，代理须允许等待完整结果。
+不支持 `audio_address`、`prompt`、`hotwords`、`temperature`、`word_timestamps`、`timestamp_granularities[]` 等历史字段。未知或重复字段返回 400；超限 413、满载 429、推理失败 502。没有 HTTP 心跳，代理须允许等待完整结果。
 
 ## 准实时
 
-`WS /v1/stream`：先发 `{}` 或 `{"language":"zh","api_key":"…"}`，收到 `{"type":"ready","sample_rate":16000}` 再发送 16 kHz、单声道、PCM16 小端二进制帧（建议每帧 100–200 ms）。最后发送文本 `end`，等待 `done` 再关闭。
+`WS /v1/stream`：先发 `{}` 或 `{"language":"zh","api_key":"…","enable_speaker_diarization":true}`，收到 `{"type":"ready","sample_rate":16000,"diarization":true}` 再发送 16 kHz、单声道、PCM16 小端二进制帧（建议每帧 100–200 ms）。最后发送文本 `end`，等待 `done` 再关闭。
 
 - `partial`：同一 `id` 按递增的 `rev` 整句替换，不可拼接为定稿。
 - `final`：按段顺序交付，清除同 `id` 草稿，时间单位秒。`done.text` 是完整正文；`error` 表示失败，不能把草稿冒充最终结果。
+- `speaker`：当服务端启用了说话人分离（且握手未显式关闭）时，按 `id` 异步回填说话人标签（如 `{"type":"speaker","id":1,"speaker":"说话人1"}`）；所有未决标签会在 `done` 之前送达，分人服务异常时自动降级为 `null`、不中断实时转写。
 - `WS /v1/realtime?intent=transcription`：OpenAI 转写子集，默认 24 kHz PCM16 Base64，`input_audio_buffer.append` 后由客户端 `commit` 或 `clear`。仅发送定稿 `delta`，拼接等于 `completed.transcript`。不支持自由提示和服务器自动提交。
 
 模型本身不做流式解码。网关定期重识别当前短句，在停顿或最长窗口处收口；短句自动语言可能不稳定。不要把预览延迟当作最终文字延迟。
@@ -71,4 +73,5 @@ uv run --no-sync python -m scripts.smoke speech.wav --language zh --realtime
 ## 来源
 
 - [CohereLabs/cohere-transcribe-2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) 与 [vLLM 布局](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-vllm)：Apache-2.0 权重，仓库不包含权重。
+- [nvidia/Nemotron-3-Diarization](https://huggingface.co/nvidia/Nemotron-3-Diarization)：独立 CPU 说话人分离模型，通过 `python -m scripts.prepare_models --with-diarizer` 下载校验。
 - [ninehills/cohere-asr-mlx](https://github.com/ninehills/cohere-asr-mlx)：MLX 推理及纯 NumPy 切段，MIT，Copyright (c) 2026 Tao Yang。见 [版本与改动](vendor/cohere_mlx/VENDORED_FROM.md) 和 [许可证](vendor/cohere_mlx/LICENSE)。

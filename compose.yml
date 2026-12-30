@@ -69,6 +69,42 @@ services:
       - /dev/devmm_svm
       - /dev/hisi_hdc
 
+  diarizer:
+    platform: linux/arm64
+    image: asrserve-diarizer:local
+    pull_policy: never
+    init: false
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      DIARIZER_MODEL_DIR: "/app/models/${ASRSERVE_DIARIZER_SUBDIR:-nemotron-3-diarization}"
+      DIARIZER_DEVICE: "${DIARIZER_DEVICE:-cpu}"
+      DIARIZER_ATTN_IMPL: "${DIARIZER_ATTN_IMPL:-sdpa}"
+      DIARIZER_STREAMING_MODE: "${DIARIZER_STREAMING_MODE:-low_latency}"
+      DIARIZER_API_KEY: "${DIARIZER_API_KEY:-}"
+      DIARIZER_MAX_OFFLINE_CONCURRENCY: "${DIARIZER_MAX_OFFLINE_CONCURRENCY:-2}"
+      DIARIZER_MAX_STREAMS: "${DIARIZER_MAX_STREAMS:-8}"
+      OMP_NUM_THREADS: "${DIARIZER_CPU_THREADS:-4}"
+      OPENBLAS_NUM_THREADS: "${DIARIZER_CPU_THREADS:-4}"
+    volumes:
+      - "${ASRSERVE_MODELS_DIR:-./models}:/app/models:ro"
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - >-
+          import os, urllib.request;
+          key = os.environ.get('DIARIZER_API_KEY', '').strip();
+          headers = {'Authorization': f'Bearer {key}'} if key else {};
+          req = urllib.request.Request('http://127.0.0.1:8001/health', headers=headers);
+          opener = urllib.request.build_opener(urllib.request.ProxyHandler({}));
+          raise SystemExit(0 if opener.open(req, timeout=4).status == 200 else 1)
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+
   api:
     platform: linux/arm64
     image: asrserve-v2-ascend-api:local
@@ -84,11 +120,16 @@ services:
         condition: service_healthy
       worker-1:
         condition: service_healthy
+      diarizer:
+        condition: service_healthy
     environment:
       ASR_BACKEND: vllm
       VLLM_URL: "${VLLM_URL:-http://worker-0:8000,http://worker-1:8000}"
       VLLM_API_KEY: "${VLLM_API_KEY:-}"
       VLLM_MAX_CONCURRENCY: "${VLLM_MAX_CONCURRENCY:-32}"
+      DIARIZER_URL: "${DIARIZER_URL:-http://diarizer:8001}"
+      DIARIZER_API_KEY: "${DIARIZER_API_KEY:-}"
+      DIARIZER_MAX_CONCURRENCY: "${DIARIZER_MAX_CONCURRENCY:-4}"
       ASR_SCHEDULER_WORKERS: "${ASR_SCHEDULER_WORKERS:-16}"
       ASR_SCHEDULER_CAPACITY: "${ASR_SCHEDULER_CAPACITY:-128}"
       ASR_MAX_FILE_SLOTS: "${ASR_MAX_FILE_SLOTS:-16}"

@@ -9,6 +9,8 @@ import numpy as np
 from app.backends.protocol import RATE, BackendError, Clip, Hypothesis
 from app.core.scheduler import Scheduler
 from app.core.segmenter import find_segment_boundaries
+from app.diarization.protocol import Diarizer, SpeakerSpan
+from app.diarization.segmentation import build_speaker_cuts
 from app.realtime.events import join_delta
 
 
@@ -17,6 +19,7 @@ class Segment:
     start: int
     end: int
     text: str
+    speaker: str | None = None
 
 
 def _clock(sample: int, separator: str) -> str:
@@ -34,23 +37,46 @@ def subtitles(segments: list[Segment], *, vtt: bool) -> str:
         interval = f"{_clock(seg.start, sep)} --> {_clock(seg.end, sep)}"
         # A recognizer cannot supply markup or insert new cue headers.
         line = escape(" ".join(seg.text.splitlines()), quote=False)
+        if seg.speaker:
+            line = f"{escape(seg.speaker, quote=False)}: {line}"
         blocks.append(f"{index}\n{interval}\n{line}")
     return "\n\n".join(blocks) + "\n\n"
 
 
-def payload(segments: list[Segment], size: int, language: str | None, verbose: bool) -> dict:
+def payload(
+    segments: list[Segment],
+    size: int,
+    language: str | None,
+    verbose: bool,
+    *,
+    speaker_spans: list[SpeakerSpan] | None = None,
+    include_speakers: bool = False,
+) -> dict:
     text = ""
     for s in segments:
         text += join_delta(text, s.text)
-    result = {"text": text}
+    result: dict = {"text": text}
     if verbose:
         result["duration"] = size / RATE
         if language is not None:
             result["language"] = language
-        result["segments"] = [
-            {"id": i, "start": s.start / RATE, "end": s.end / RATE, "text": s.text}
-            for i, s in enumerate(segments)
-        ]
+        serialized_segments = []
+        for i, s in enumerate(segments):
+            item: dict = {"id": i, "start": s.start / RATE, "end": s.end / RATE, "text": s.text}
+            if include_speakers or s.speaker is not None:
+                item["speaker"] = s.speaker
+            serialized_segments.append(item)
+        result["segments"] = serialized_segments
+        if speaker_spans is not None:
+            result["speaker_segments"] = [
+                {
+                    "start": round(sp.start_sample / RATE, 3),
+                    "end": round(sp.end_sample / RATE, 3),
+                    "speaker": sp.speaker,
+                    "confidence": sp.confidence,
+                }
+                for sp in speaker_spans
+            ]
     return result
 
 
@@ -80,33 +106,74 @@ async def _decode(scheduler: Scheduler, clips: list[Clip]) -> list[Hypothesis]:
         await asyncio.gather(*jobs, return_exceptions=True)
 
 
-async def _batch(scheduler: Scheduler, clips: list[Clip], depth: int = 0) -> list[Segment]:
+async def _batch(
+    scheduler: Scheduler,
+    clips: list[Clip],
+    speakers: dict[int, str | None],
+    depth: int = 0,
+) -> list[Segment]:
     # Only digital zero is known silence. Never discard a weak voice by RMS.
     audible = [c for c in clips if np.any(c.pcm)]
     values = {h.id: h for h in await _decode(scheduler, audible)}
-    segments = []
+    segments: list[Segment] = []
     for clip in clips:
+        speaker = speakers.get(clip.id)
         h = values.get(clip.id)
         if h and h.finish_reason == "length":
             if depth >= 2 or len(clip.pcm) < RATE:
                 raise BackendError(
                     "Repeated token limit; refusing to return a truncated transcript"
                 )
-            segments.extend(await _batch(scheduler, _bisect(clip), depth + 1))
+            sub_clips = _bisect(clip)
+            sub_speakers = {c.id: speaker for c in sub_clips}
+            segments.extend(await _batch(scheduler, sub_clips, sub_speakers, depth + 1))
         else:
             segments.append(
-                Segment(clip.start_sample, clip.end_sample, h.text.strip() if h else "")
+                Segment(clip.start_sample, clip.end_sample, h.text.strip() if h else "", speaker)
             )
     return segments
 
 
 async def transcribe(
-    scheduler: Scheduler, pcm: np.ndarray, language: str | None, *, short: bool
+    scheduler: Scheduler,
+    pcm: np.ndarray,
+    language: str | None,
+    *,
+    short: bool,
 ) -> list[Segment]:
     strategy = dict(max_chunk_s=10, target_chunk_s=6, min_chunk_s=2) if short else {}
     bounds = await asyncio.to_thread(find_segment_boundaries, pcm, **strategy)
-    segments = []
+    segments: list[Segment] = []
     for i in range(0, len(bounds), 4):
         clips = [Clip(a, a, b, pcm[a:b], language) for a, b in bounds[i : i + 4]]
-        segments.extend(await _batch(scheduler, clips))
+        segments.extend(await _batch(scheduler, clips, {}))
     return segments
+
+
+async def transcribe_with_diarization(
+    scheduler: Scheduler,
+    diarizer: Diarizer,
+    pcm: np.ndarray,
+    language: str | None,
+    *,
+    short: bool,
+) -> tuple[list[Segment], list[SpeakerSpan]]:
+    """Diarize whole recording, build speaker-bounded cuts, and batch-decode."""
+    spans = await diarizer.diarize(pcm)
+    cuts = await asyncio.to_thread(build_speaker_cuts, pcm, spans, short=short)
+    segments: list[Segment] = []
+    for i in range(0, len(cuts), 4):
+        batch_cuts = cuts[i : i + 4]
+        clips = [
+            Clip(
+                cut.start_sample,
+                cut.start_sample,
+                cut.end_sample,
+                pcm[cut.start_sample : cut.end_sample],
+                language,
+            )
+            for cut in batch_cuts
+        ]
+        speakers = {cut.start_sample: cut.speaker for cut in batch_cuts}
+        segments.extend(await _batch(scheduler, clips, speakers))
+    return segments, spans

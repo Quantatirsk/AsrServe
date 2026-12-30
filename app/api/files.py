@@ -12,11 +12,11 @@ from starlette.requests import ClientDisconnect
 from app.api.security import authorize
 from app.backends.protocol import MODEL, BusyError, parse_language
 from app.core.audio import MAX_UPLOAD, AudioError, TooLong, decode_audio
-from app.core.transcript import payload, subtitles, transcribe
+from app.core.transcript import payload, subtitles, transcribe, transcribe_with_diarization
 
 router = APIRouter()
 FORMATS = ("json", "verbose_json", "text", "srt", "vtt")
-FIELDS = {"file", "language", "response_format", "model"}
+FIELDS = {"file", "language", "response_format", "model", "enable_speaker_diarization"}
 SCHEMA = {
     "requestBody": {
         "required": True,
@@ -35,6 +35,7 @@ SCHEMA = {
                             "default": "json",
                         },
                         "model": {"type": "string", "enum": [MODEL]},
+                        "enable_speaker_diarization": {"type": "boolean", "default": False},
                     },
                 }
             }
@@ -98,13 +99,26 @@ async def _multipart(request: Request) -> FormData:
         raise HTTPException(408, "Upload timed out") from exc
 
 
+def _parse_bool_field(raw: object, *, name: str) -> bool:
+    if raw is None:
+        return False
+    if not isinstance(raw, str):
+        raise HTTPException(400, f"{name} must be true or false")
+    cleaned = raw.strip().lower()
+    if cleaned in ("", "false", "0", "no", "off"):
+        return False
+    if cleaned in ("true", "1", "yes", "on"):
+        return True
+    raise HTTPException(400, f"{name} must be true or false")
+
+
 def _options(form: FormData):
     unknown = set(form) - FIELDS
     if unknown:
         raise HTTPException(
             400,
-            f"Unsupported in 2.0: {', '.join(sorted(unknown))[:128]}. "
-            "Send only file, language, response_format and optional model.",
+            f"Unsupported field(s): {', '.join(sorted(unknown))[:128]}. "
+            "Send only file, language, response_format, enable_speaker_diarization and optional model.",
         )
     if len(form) != len(form.multi_items()):
         raise HTTPException(400, "Duplicate form field")
@@ -122,10 +136,19 @@ def _options(form: FormData):
         language = parse_language(form.get("language"))
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    return file, language, fmt
+    diarize = _parse_bool_field(
+        form.get("enable_speaker_diarization"), name="enable_speaker_diarization"
+    )
+    return file, language, fmt, diarize
 
 
-async def _process(request: Request, file: UploadFile, language: str | None, fmt: str):
+async def _process(
+    request: Request, file: UploadFile, language: str | None, fmt: str, diarize: bool
+):
+    diarizer = getattr(request.app.state, "diarizer", None)
+    if diarize and diarizer is None:
+        raise HTTPException(503, "Speaker diarization is not configured on this server")
+
     decoding = asyncio.create_task(asyncio.to_thread(decode_audio, file.file, file.filename or ""))
     try:
         pcm = await asyncio.shield(decoding)
@@ -137,14 +160,30 @@ async def _process(request: Request, file: UploadFile, language: str | None, fmt
         raise HTTPException(413, str(exc)) from exc
     except AudioError as exc:
         raise HTTPException(400, str(exc)) from exc
+
     short = fmt in ("srt", "vtt")
-    segments = await transcribe(request.app.state.scheduler, pcm, language, short=short)
+    speaker_spans = None
+    if diarize:
+        assert diarizer is not None
+        segments, speaker_spans = await transcribe_with_diarization(
+            request.app.state.scheduler, diarizer, pcm, language, short=short
+        )
+    else:
+        segments = await transcribe(request.app.state.scheduler, pcm, language, short=short)
+
     if short:
         return PlainTextResponse(
             subtitles(segments, vtt=fmt == "vtt"),
             media_type="text/vtt" if fmt == "vtt" else "application/x-subrip",
         )
-    result = payload(segments, len(pcm), language, fmt == "verbose_json")
+    result = payload(
+        segments,
+        len(pcm),
+        language,
+        fmt == "verbose_json",
+        speaker_spans=speaker_spans,
+        include_speakers=diarize,
+    )
     return PlainTextResponse(result["text"]) if fmt == "text" else result
 
 
@@ -158,8 +197,8 @@ async def transcriptions(request: Request):
     async with slots:
         form = await _multipart(request)
         try:
-            file, language, fmt = _options(form)
-            job = asyncio.create_task(_process(request, file, language, fmt))
+            file, language, fmt, diarize = _options(form)
+            job = asyncio.create_task(_process(request, file, language, fmt, diarize))
             # request.stream() has been drained, so the next ASGI event is disconnect.
             disconnect = asyncio.create_task(request.receive())
             try:

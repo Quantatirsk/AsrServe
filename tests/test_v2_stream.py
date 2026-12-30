@@ -408,7 +408,7 @@ def test_v2_stream_handshake_partial_final_done_and_auth(monkeypatch):
         with client.websocket_connect("/v1/stream") as ws:
             ws.send_json({"language": "zh", "api_key": "secret"})
             ready = ws.receive_json()
-            assert ready == {"type": "ready", "sample_rate": 16000}
+            assert ready == {"type": "ready", "sample_rate": 16000, "diarization": False}
 
             ws.send_bytes(_f32_to_pcm16(_tone_f32(0.5)))
             partial = ws.receive_json()
@@ -450,7 +450,7 @@ def test_v2_stream_rejects_removed_v1_fields_and_invalid_inputs(monkeypatch):
             {"context": "legacy"},
             {"prompt": "hints"},
             {"hotwords": ["Ada"]},
-            {"enable_speaker_diarization": True},
+            {"enable_speaker_diarization": "yes"},
             {"language": "klingon"},
         ):
             with client.websocket_connect("/v1/stream") as ws:
@@ -644,7 +644,11 @@ def test_v2_stream_integration_with_real_scheduler_and_security():
         # Valid API key in handshake succeeds end-to-end through real Scheduler.
         with client.websocket_connect("/v1/stream") as ws:
             ws.send_json({"api_key": "tok-123", "language": "zh"})
-            assert ws.receive_json() == {"type": "ready", "sample_rate": 16000}
+            assert ws.receive_json() == {
+                "type": "ready",
+                "sample_rate": 16000,
+                "diarization": False,
+            }
             ws.send_bytes(_f32_to_pcm16(_tone_f32(0.4)))
             ws.send_text("end")
             events = []

@@ -1,0 +1,54 @@
+# Multi-arch (linux/arm64 + linux/amd64) CPU Nemotron-3-Diarization service.
+# Runs independently of GPU/NPU ASR workers so Ascend 910B, Iluvatar CoreX,
+# NVIDIA, and x86/ARM hosts share one identical, lightweight diarizer image.
+FROM python:3.12-slim-bookworm
+
+ARG TARGETARCH
+ARG PIP_INDEX_URL=https://pypi.org/simple
+ARG PYTORCH_CPU_INDEX_URL=https://download.pytorch.org/whl/cpu
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    OMP_NUM_THREADS=4 \
+    OPENBLAS_NUM_THREADS=4 \
+    DIARIZER_MODEL_DIR=/app/models/nemotron-3-diarization \
+    DIARIZER_DEVICE=cpu \
+    DIARIZER_ATTN_IMPL=sdpa \
+    DIARIZER_STREAMING_MODE=low_latency \
+    DIARIZER_HOST=0.0.0.0 \
+    DIARIZER_PORT=8001
+
+RUN --mount=type=cache,target=/root/.cache/pip \
+    if [ "${TARGETARCH}" = "amd64" ]; then \
+        python3 -m pip install --no-cache-dir \
+            --index-url "${PYTORCH_CPU_INDEX_URL}" \
+            --extra-index-url "${PIP_INDEX_URL}" \
+            "torch>=2.5,<3"; \
+    else \
+        python3 -m pip install --no-cache-dir \
+            --index-url "${PIP_INDEX_URL}" \
+            "torch>=2.5,<3"; \
+    fi \
+    && python3 -m pip install --no-cache-dir \
+        --index-url "${PIP_INDEX_URL}" \
+        "numpy>=2.2,<3" \
+        "safetensors>=0.5,<1" \
+        "fastapi>=0.136,<0.169" \
+        "uvicorn>=0.40,<1" \
+        "websockets>=15,<17" \
+        "python-multipart>=0.0.22,<0.1" \
+    && python3 -m pip check
+
+WORKDIR /app
+COPY diarizer /app/diarizer
+
+# Syntax and pure-PyTorch import smoke check.
+RUN python3 -B -c "import torch, safetensors, diarizer.nemotron, diarizer.server; print('torch:', torch.__version__)"
+
+USER 65534:65534
+EXPOSE 8001
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=60s --retries=6 \
+    CMD ["python3", "-c", "import os, sys, urllib.request; port = os.environ.get('DIARIZER_PORT', '8001'); key = os.environ.get('DIARIZER_API_KEY', '').strip(); headers = {'Authorization': f'Bearer {key}'} if key else {}; req = urllib.request.Request(f'http://127.0.0.1:{port}/health', headers=headers); opener = urllib.request.build_opener(urllib.request.ProxyHandler({})); resp = opener.open(req, timeout=4); sys.exit(0 if resp.status == 200 else 1)"]
+
+CMD ["python3", "-m", "diarizer.server"]

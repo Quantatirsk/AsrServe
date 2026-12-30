@@ -67,6 +67,23 @@ class FinalEvent:
 
 
 @dataclass(frozen=True)
+class SpeakerEvent:
+    generation: int
+    turn_id: int
+    segment_id: int
+    speaker: str | None
+
+    def to_native_dict(self) -> dict:
+        return {
+            "type": "speaker",
+            "id": self.segment_id,
+            "turn_id": self.turn_id,
+            "segment_id": self.segment_id,
+            "speaker": self.speaker,
+        }
+
+
+@dataclass(frozen=True)
 class DoneEvent:
     generation: int
     turn_id: int
@@ -95,7 +112,7 @@ class ErrorEvent:
         }
 
 
-RealtimeEvent = PartialEvent | FinalEvent | DoneEvent | ErrorEvent
+RealtimeEvent = PartialEvent | FinalEvent | SpeakerEvent | DoneEvent | ErrorEvent
 
 
 @dataclass

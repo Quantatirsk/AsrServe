@@ -314,6 +314,7 @@
             <option value="auto">自动识别</option>
           </select></label
         >
+        <label><input id="diarize" type="checkbox" style="min-height: auto" />说话人分离</label>
       </div>
       <div class="display">
         <div class="row statusline">
@@ -351,12 +352,47 @@
       };
       for (const [code, name] of Object.entries(languages))
         $("language").add(new Option(name, code));
+      fetch("./health")
+        .then((r) => (r.ok ? r.json() : null))
+        .then((h) => {
+          if (h?.diarization?.enabled) $("diarize").checked = true;
+        })
+        .catch(() => {});
       const status = (message, state = "idle") => {
         $("status").textContent = message;
         document.querySelector("main").dataset.state = state;
       };
       function lock(active) {
-        for (const id of ["upload", "start", "key", "language"]) $(id).disabled = active;
+        for (const id of ["upload", "start", "key", "language", "diarize"]) $(id).disabled = active;
+      }
+      function formatSegments(items) {
+        const lines = [];
+        for (const item of items) {
+          const piece = (item.text || "").trim();
+          if (!piece) continue;
+          if (item.speaker) {
+            if (lines.length && lines[lines.length - 1].speaker === item.speaker) {
+              const prev = lines[lines.length - 1].text;
+              const sp =
+                prev &&
+                !/[\s\u3000-\u9fff\uff00-\uffef]$/u.test(prev) &&
+                !/^[\s.,!?;:)\]}\u3000-\u9fff\uff00-\uffef]/u.test(piece);
+              lines[lines.length - 1].text = prev + (sp ? " " : "") + piece;
+            } else {
+              lines.push({ speaker: item.speaker, text: piece });
+            }
+          } else if (lines.length && !lines[lines.length - 1].speaker) {
+            const prev = lines[lines.length - 1].text;
+            const sp =
+              prev &&
+              !/[\s\u3000-\u9fff\uff00-\uffef]$/u.test(prev) &&
+              !/^[\s.,!?;:)\]}\u3000-\u9fff\uff00-\uffef]/u.test(piece);
+            lines[lines.length - 1].text = prev + (sp ? " " : "") + piece;
+          } else {
+            lines.push({ speaker: null, text: piece });
+          }
+        }
+        return lines.map((l) => (l.speaker ? `[${l.speaker}] ${l.text}` : l.text)).join("\n");
       }
       function show(text) {
         $("final").textContent = text;
@@ -377,6 +413,8 @@
           const form = new FormData();
           form.set("file", file);
           form.set("language", $("language").value);
+          form.set("response_format", "verbose_json");
+          if ($("diarize").checked) form.set("enable_speaker_diarization", "true");
           const key = $("key").value.trim();
           const response = await fetch("./v1/audio/transcriptions", {
             method: "POST",
@@ -388,7 +426,10 @@
             throw Error(
               response.status === 401 ? "请检查 API Key。" : result.detail || "文件转写失败。",
             );
-          show(result.text);
+          const formatted = Array.isArray(result.segments) && result.segments.some((s) => s.speaker)
+            ? formatSegments(result.segments)
+            : result.text;
+          show(formatted);
           status(result.text ? `已完成 · ${file.name}` : "未识别到语音。");
         } catch (e) {
           status(e.message, "error");
@@ -407,6 +448,15 @@
           timeout,
           closed = false;
         const drafts = new Map();
+        const finals = new Map();
+        const speakers = new Map();
+        const renderStream = () => {
+          const ordered = [...finals.entries()]
+            .sort((a, b) => a[0] - b[0])
+            .map(([id, text]) => ({ text, speaker: speakers.get(id) || null }));
+          show(formatSegments(ordered));
+          $("draft").textContent = [...drafts.values()].map((d) => d.text).join("");
+        };
         function releaseMic() {
           stream?.getTracks().forEach((track) => track.stop());
           node?.disconnect();
@@ -443,7 +493,11 @@
           timeout = setTimeout(() => finish("连接超时。", true), 15000);
           ws.onopen = () =>
             ws.send(
-              JSON.stringify({ language: $("language").value, api_key: $("key").value.trim() }),
+              JSON.stringify({
+                language: $("language").value,
+                api_key: $("key").value.trim(),
+                enable_speaker_diarization: $("diarize").checked,
+              }),
             );
           ws.onerror = ws.onclose = () => finish("连接中断，已保留定稿。", true);
           ws.onmessage = ({ data }) => {
@@ -479,18 +533,16 @@
                   break;
                 case "final":
                   drafts.delete(event.id);
-                  const previous = $("final").textContent,
-                    piece = event.text.trim();
-                  const space =
-                    previous &&
-                    piece &&
-                    !/[\s\u3000-\u9fff\uff00-\uffef]$/u.test(previous) &&
-                    !/^[\s.,!?;:)\]}\u3000-\u9fff\uff00-\uffef]/u.test(piece);
-                  show(previous + (space ? " " : "") + piece);
-                  $("draft").textContent = [...drafts.values()].map((d) => d.text).join("");
+                  if (event.text.trim()) finals.set(event.id, event.text.trim());
+                  renderStream();
+                  break;
+                case "speaker":
+                  if (event.speaker) speakers.set(event.id, event.speaker);
+                  renderStream();
                   break;
                 case "done":
-                  show(event.text);
+                  if (finals.size) renderStream();
+                  else show(event.text);
                   finish(event.text ? "录音转写完成" : "未识别到语音。");
                   break;
                 case "error":
