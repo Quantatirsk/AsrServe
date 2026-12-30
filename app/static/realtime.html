@@ -437,7 +437,7 @@
           await context.resume();
           await context.audioWorklet.addModule("./realtime/recorder.js");
           if (closed) return;
-          const url = new URL("./v2/stream", location.href);
+          const url = new URL("./v1/stream", location.href);
           url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
           ws = new WebSocket(url);
           timeout = setTimeout(() => finish("连接超时。", true), 15000);

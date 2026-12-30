@@ -75,7 +75,7 @@ def test_minimal_and_discovery(client):
     assert conn.get("/health").json()["ready"]
     assert conn.get("/v1/models").json()["data"][0]["id"] == MODEL
     assert conn.get("/v1/config").status_code == 404
-    assert "/v2/stream" in conn.get("/realtime").text
+    assert "/v1/stream" in conn.get("/realtime").text
     assert "registerProcessor" in conn.get("/realtime/recorder.js").text
     assert send(conn).json() == {"text": "Hello"}
     assert model.calls[0].language is None
@@ -162,15 +162,15 @@ def test_auth_and_origin_before_work():
         headers = {"Authorization": "Bearer secret"}
         assert send(conn, headers={**headers, "Origin": "https://other.invalid"}).status_code == 401
         assert send(conn, headers=headers).status_code == 200
-        with conn.websocket_connect("/v2/stream?token=secret") as ws:
+        with conn.websocket_connect("/v1/stream?token=secret") as ws:
             ws.send_json({})
             assert ws.receive_json()["type"] == "error"
         with conn.websocket_connect(
-            "/v2/stream", headers={"Origin": "https://other.invalid"}
+            "/v1/stream", headers={"Origin": "https://other.invalid"}
         ) as ws:
             ws.send_json({"api_key": "secret"})
             assert ws.receive_json()["code"] == "unauthorized"
-        with conn.websocket_connect("/v2/stream") as ws:
+        with conn.websocket_connect("/v1/stream") as ws:
             ws.send_json({"api_key": "secret", "language": "zh"})
             assert ws.receive_json()["type"] == "ready"
             ws.send_bytes(wav()[44:])

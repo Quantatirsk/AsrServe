@@ -63,7 +63,7 @@ async def smoke(url: str, path: Path, language: str, realtime: bool):
     raw = np.clip(np.rint(pcm * 32768), -32768, 32767).astype("<i2").tobytes()
     endpoint = parsed._replace(
         scheme="wss" if parsed.scheme == "https" else "ws",
-        path=parsed.path.rstrip("/") + "/v2/stream",
+        path=parsed.path.rstrip("/") + "/v1/stream",
     ).geturl()
     async with websockets.connect(endpoint, additional_headers=headers, proxy=None) as ws:
         await ws.send(json.dumps({"language": language}))
@@ -117,7 +117,7 @@ if __name__ == "__main__":
     parser.add_argument("--url", default="http://127.0.0.1:18003")
     parser.add_argument("--language", default="auto")
     parser.add_argument(
-        "--realtime", action="store_true", help="Also replay at original speed over /v2/stream"
+        "--realtime", action="store_true", help="Also replay at original speed over /v1/stream"
     )
     args = parser.parse_args()
     asyncio.run(smoke(args.url, args.file, args.language, args.realtime))

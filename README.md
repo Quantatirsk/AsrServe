@@ -45,7 +45,7 @@ curl -f http://127.0.0.1:18003/v1/audio/transcriptions \
 
 ## 准实时
 
-`WS /v2/stream` 取代 1.x 的 `/v1/stream`。先发 `{}` 或 `{"language":"zh","api_key":"…"}`，收到 `{"type":"ready","sample_rate":16000}` 再发送 16 kHz、单声道、PCM16 小端二进制帧（建议每帧 100–200 ms）。最后发送文本 `end`，等待 `done` 再关闭。
+`WS /v1/stream`：先发 `{}` 或 `{"language":"zh","api_key":"…"}`，收到 `{"type":"ready","sample_rate":16000}` 再发送 16 kHz、单声道、PCM16 小端二进制帧（建议每帧 100–200 ms）。最后发送文本 `end`，等待 `done` 再关闭。
 
 - `partial`：同一 `id` 按递增的 `rev` 整句替换，不可拼接为定稿。
 - `final`：按段顺序交付，清除同 `id` 草稿，时间单位秒。`done.text` 是完整正文；`error` 表示失败，不能把草稿冒充最终结果。
