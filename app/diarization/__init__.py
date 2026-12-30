@@ -1,6 +1,6 @@
-"""Gateway diarization port, adapters, and speaker-aware segmentation."""
+"""Gateway diarization port, in-process adapter, and speaker-aware segmentation."""
 
-from .http_client import HttpDiarizer
+from .local import LocalDiarizer
 from .protocol import Diarizer, DiarizerError, DiarizerStream, SpeakerSpan
 from .segmentation import SpeakerCut, build_speaker_cuts
 
@@ -8,7 +8,7 @@ __all__ = [
     "Diarizer",
     "DiarizerError",
     "DiarizerStream",
-    "HttpDiarizer",
+    "LocalDiarizer",
     "SpeakerCut",
     "SpeakerSpan",
     "build_speaker_cuts",

@@ -1,27 +1,17 @@
-# Optional source-build overlay for Iluvatar CoreX (ivcore11):
-#   docker compose -f compose.yml -f compose.build.yml build
+# Optional source-build overlay for Iluvatar CoreX (ivcore11) single unified image:
+#   docker compose -f compose.yml -f compose.build.yml build worker-0
 #   docker compose -f compose.yml -f compose.build.yml up -d --build
+x-iluvatar-build: &iluvatar-build
+  build:
+    context: .
+    dockerfile: Dockerfile.iluvatar
+    args:
+      COREX_BASE_IMAGE: "${COREX_BASE_IMAGE:-dev-community-acr-registry.cn-shanghai.cr.aliyuncs.com/dev-community/vllm-iluvatar:0.31.0-corex5.0.0}"
+
 services:
   worker-0:
-    build:
-      context: .
-      dockerfile: Dockerfile.iluvatar
-      args:
-        COREX_BASE_IMAGE: "${COREX_BASE_IMAGE:-dev-community-acr-registry.cn-shanghai.cr.aliyuncs.com/dev-community/vllm-iluvatar:0.31.0-corex5.0.0}"
-
+    <<: *iluvatar-build
   worker-1:
-    build:
-      context: .
-      dockerfile: Dockerfile.iluvatar
-      args:
-        COREX_BASE_IMAGE: "${COREX_BASE_IMAGE:-dev-community-acr-registry.cn-shanghai.cr.aliyuncs.com/dev-community/vllm-iluvatar:0.31.0-corex5.0.0}"
-
-  diarizer:
-    build:
-      context: .
-      dockerfile: Dockerfile.diarizer
-
+    <<: *iluvatar-build
   api:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    <<: *iluvatar-build

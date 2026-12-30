@@ -1,6 +1,8 @@
-# AsrServe 2.0 / Iluvatar CoreX (ivcore11). 使用预构建/离线导入镜像，不构建、不拉取。
-# 两个 Worker 各绑定一张物理卡；默认 0 / 1，可用 ILUVATAR_GPU_0 / ILUVATAR_GPU_1 覆盖。
-# 注意：容器内的 cuda:0 是 CUDA_VISIBLE_DEVICES 过滤后的逻辑编号，不是宿主机卡号。
+# AsrServe / Iluvatar CoreX (ivcore11) 单镜像统一部署（不构建、不拉取）。
+# 统一使用同一个镜像 asrserve-iluvatar:local：
+#   - worker-0 / worker-1：各绑定一张物理卡（默认 0 / 1，可用 ILUVATAR_GPU_0 / ILUVATAR_GPU_1 覆盖）
+#   - api：网关 + 进程内 CPU Nemotron 说话人分离（离线文件 + 实时流式）
+# 注意：Worker 容器内的 cuda:0 是 CUDA_VISIBLE_DEVICES 过滤后的逻辑编号，不是宿主机卡号。
 # 如需从源码构建镜像，请配合 compose.build.yml：
 #   docker compose -f compose.yml -f compose.build.yml up -d --build
 name: asrserve-iluvatar-2gpu
@@ -24,8 +26,9 @@ x-worker-env: &worker-env
   COHERE_MODEL_DIR: "/app/models/${ASRSERVE_MODEL_SUBDIR:-e7a14c47621a0b2f905fe22e42f601ac0e218201}"
 
 x-worker: &worker
-  image: asrserve-v2-iluvatar-worker:local
+  image: asrserve-iluvatar:local
   pull_policy: never
+  command: ["python3", "-m", "worker.server"]
   init: true
   restart: unless-stopped
   ipc: host
@@ -92,48 +95,11 @@ services:
       <<: *worker-env
       CUDA_VISIBLE_DEVICES: "${ILUVATAR_GPU_1:-1}"
 
-  diarizer:
-    image: asrserve-diarizer:local
-    pull_policy: never
-    init: false
-    restart: unless-stopped
-    stop_grace_period: 30s
-    environment:
-      DIARIZER_MODEL_DIR: "/app/models/${ASRSERVE_DIARIZER_SUBDIR:-nemotron-3-diarization}"
-      DIARIZER_DEVICE: "${DIARIZER_DEVICE:-cpu}"
-      DIARIZER_ATTN_IMPL: "${DIARIZER_ATTN_IMPL:-sdpa}"
-      DIARIZER_STREAMING_MODE: "${DIARIZER_STREAMING_MODE:-low_latency}"
-      DIARIZER_API_KEY: "${DIARIZER_API_KEY:-}"
-      DIARIZER_MAX_OFFLINE_CONCURRENCY: "${DIARIZER_MAX_OFFLINE_CONCURRENCY:-2}"
-      DIARIZER_MAX_STREAMS: "${DIARIZER_MAX_STREAMS:-8}"
-      OMP_NUM_THREADS: "${DIARIZER_CPU_THREADS:-4}"
-      OPENBLAS_NUM_THREADS: "${DIARIZER_CPU_THREADS:-4}"
-    volumes:
-      - type: bind
-        source: "${ASRSERVE_MODELS_DIR:-./models}"
-        target: /app/models
-        read_only: true
-    healthcheck:
-      test:
-        - CMD
-        - python3
-        - -c
-        - >-
-          import os, urllib.request;
-          key = os.environ.get('DIARIZER_API_KEY', '').strip();
-          headers = {'Authorization': f'Bearer {key}'} if key else {};
-          req = urllib.request.Request('http://127.0.0.1:8001/health', headers=headers);
-          opener = urllib.request.build_opener(urllib.request.ProxyHandler({}));
-          raise SystemExit(0 if opener.open(req, timeout=4).status == 200 else 1)
-      interval: 15s
-      timeout: 5s
-      retries: 10
-      start_period: 60s
-
   api:
-    image: asrserve-v2-iluvatar-api:local
+    image: asrserve-iluvatar:local
     pull_policy: never
-    # 兼容宿主机 docker-init 仅 root 可执行的环境；API 镜像仍以非 root 用户运行。
+    command: ["python3", "start.py"]
+    # 兼容宿主机 docker-init 仅 root 可执行的环境；网关容器不挂载 GPU，在 CPU 上运行 Nemotron 分人。
     init: false
     restart: unless-stopped
     stop_grace_period: 30s
@@ -144,16 +110,25 @@ services:
         condition: service_healthy
       worker-1:
         condition: service_healthy
-      diarizer:
-        condition: service_healthy
+    volumes:
+      - type: bind
+        source: "${ASRSERVE_MODELS_DIR:-./models}"
+        target: /app/models
+        read_only: true
     environment:
+      CUDA_VISIBLE_DEVICES: ""
       ASR_BACKEND: vllm
       VLLM_URL: "${VLLM_URL:-http://worker-0:8000,http://worker-1:8000}"
       VLLM_API_KEY: "${VLLM_API_KEY:-}"
       VLLM_MAX_CONCURRENCY: "${VLLM_MAX_CONCURRENCY:-32}"
-      DIARIZER_URL: "${DIARIZER_URL:-http://diarizer:8001}"
-      DIARIZER_API_KEY: "${DIARIZER_API_KEY:-}"
-      DIARIZER_MAX_CONCURRENCY: "${DIARIZER_MAX_CONCURRENCY:-4}"
+      DIARIZER_MODEL_DIR: "${DIARIZER_MODEL_DIR:-/app/models/nemotron-3-diarization}"
+      DIARIZER_DEVICE: "${DIARIZER_DEVICE:-cpu}"
+      DIARIZER_ATTN_IMPL: "${DIARIZER_ATTN_IMPL:-sdpa}"
+      DIARIZER_STREAMING_MODE: "${DIARIZER_STREAMING_MODE:-low_latency}"
+      DIARIZER_CPU_THREADS: "${DIARIZER_CPU_THREADS:-4}"
+      DIARIZER_MAX_CONCURRENCY: "${DIARIZER_MAX_CONCURRENCY:-2}"
+      OMP_NUM_THREADS: "${DIARIZER_CPU_THREADS:-4}"
+      OPENBLAS_NUM_THREADS: "${DIARIZER_CPU_THREADS:-4}"
       ASR_SCHEDULER_WORKERS: "${ASR_SCHEDULER_WORKERS:-16}"
       ASR_SCHEDULER_CAPACITY: "${ASR_SCHEDULER_CAPACITY:-128}"
       ASR_MAX_FILE_SLOTS: "${ASR_MAX_FILE_SLOTS:-16}"
@@ -164,7 +139,7 @@ services:
     healthcheck:
       test:
         - CMD
-        - python
+        - python3
         - -c
         - >-
           import os, urllib.request;
@@ -176,7 +151,7 @@ services:
       interval: 15s
       timeout: 5s
       retries: 3
-      start_period: 60s
+      start_period: 90s
 
 networks:
   default:

@@ -1,4 +1,6 @@
-# Iluvatar CoreX (ivcore11 — BI-V150 / MR-V100 / MR-V50) inference worker for Cohere Transcribe 2.0.
+# Unified Iluvatar CoreX (ivcore11 — BI-V150 / MR-V100 / MR-V50) image for AsrServe:
+# provides Cohere Transcribe 2.0 CoreX worker, HTTP/WS gateway API, and in-process
+# CPU Nemotron-3-Diarization in one single image (selected via container command).
 # Override COREX_BASE_IMAGE in .env / --build-arg with the exact tag from developer.iluvatar.com
 # matching your host ix-driver and CPU architecture (x86_64 or aarch64).
 ARG COREX_BASE_IMAGE=dev-community-acr-registry.cn-shanghai.cr.aliyuncs.com/dev-community/vllm-iluvatar:0.31.0-corex5.0.0
@@ -20,25 +22,39 @@ ENV PYTHONUNBUFFERED=1 \
     OPENBLAS_NUM_THREADS=4 \
     COHERE_MODEL_DIR=/app/models/e7a14c47621a0b2f905fe22e42f601ac0e218201
 
+# Install ffmpeg if not already present (supports Debian/Ubuntu and RHEL/openEuler bases).
+RUN if ! command -v ffmpeg >/dev/null 2>&1; then \
+        if command -v apt-get >/dev/null 2>&1; then \
+            apt-get -o Acquire::Retries=3 update \
+            && apt-get -o Acquire::Retries=3 install -y --no-install-recommends ffmpeg \
+            && rm -rf /var/lib/apt/lists/*; \
+        elif command -v dnf >/dev/null 2>&1; then \
+            dnf install -y ffmpeg && dnf clean all; \
+        elif command -v yum >/dev/null 2>&1; then \
+            yum install -y ffmpeg && yum clean all; \
+        fi; \
+    fi
+
 # Lock pre-installed CoreX torch / ixformer / triton packages; never replace them from PyPI.
 RUN python3 -m pip freeze --exclude-editable > /tmp/corex-constraints.txt \
     && (python3 -m pip check || true) | sort > /tmp/pip-check-before.txt \
     && python3 -m pip install --no-cache-dir -c /tmp/corex-constraints.txt \
-        fastapi uvicorn python-multipart safetensors numpy \
+        fastapi uvicorn httpx websockets soxr python-multipart safetensors numpy \
     && (python3 -m pip check || true) | sort > /tmp/pip-check-after.txt \
     && diff -u /tmp/pip-check-before.txt /tmp/pip-check-after.txt \
     && rm -f /tmp/corex-constraints.txt /tmp/pip-check-before.txt /tmp/pip-check-after.txt
 
 WORKDIR /app
-COPY app/__init__.py /app/app/__init__.py
-COPY app/backends/assets.py app/backends/protocol.py /app/app/backends/
-COPY vendor/cohere_mlx/LICENSE vendor/cohere_mlx/tokenizer.py /app/vendor/cohere_mlx/
+COPY start.py /app/start.py
+COPY app /app/app
+COPY diarizer /app/diarizer
 COPY worker /app/worker
+COPY vendor/cohere_mlx/LICENSE vendor/cohere_mlx/tokenizer.py /app/vendor/cohere_mlx/
 
-# Build-time syntax and import check (CoreX libcuda.so is bind-mounted at runtime).
-RUN python3 -B -c "import torch, worker.iluvatar, worker.cohere_torch, worker.server; print(torch.__version__)"
+# Build-time syntax and import checks for both CoreX worker and CPU gateway + diarizer.
+RUN python3 -B -c "import torch, worker.iluvatar, worker.cohere_torch, worker.server, diarizer.nemotron, app.main; print('torch:', torch.__version__, 'app:', app.main.app.version)"
 
-EXPOSE 8000
+EXPOSE 8000 18003
 
 HEALTHCHECK --interval=15s --timeout=5s --start-period=180s --retries=12 \
     CMD ["python3", "-c", "import os, sys, urllib.request; port = os.environ.get('WORKER_PORT', '8000'); opener = urllib.request.build_opener(urllib.request.ProxyHandler({})); resp = opener.open(f'http://127.0.0.1:{port}/health', timeout=4); sys.exit(0 if resp.status == 200 else 1)"]

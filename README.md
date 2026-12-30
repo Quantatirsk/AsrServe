@@ -44,7 +44,7 @@ curl -f http://127.0.0.1:18003/v1/audio/transcriptions \
 - `language`：省略或 `auto` 自动识别，或者指定 `ar de el en es fr it ja ko nl pl pt vi zh` 之一。短音频建议显式指定。
 - `response_format`：`json`、`verbose_json`、`text`、`srt`、`vtt`。`verbose_json` 返回秒数 `duration`、`segments[{id,start,end,text}]`，仅在显式指定语言时返回 `language`。时间轴取自实际音频切点，不代表逐词精度。字幕使用最长 10 秒的短段，普通文本最长 30 秒，分段不同可能导致识别文字不同。
 - `model`：仅为 SDK 保留，唯一合法值 `cohere-transcribe-2.0`，可由 `GET /v1/models` 查询。
-- `enable_speaker_diarization`：可选布尔值（默认 `false`）。启用后由独立 CPU Nemotron 服务先做说话人分离并按换人点切段转写，`verbose_json` 返回每段 `speaker` 及原始 `speaker_segments`（未配置 `DIARIZER_URL` / `DIARIZER_MODEL_DIR` 时返回 503）。
+- `enable_speaker_diarization`：可选布尔值（默认 `false`）。启用后由进程内 CPU Nemotron 引擎先做说话人分离并按换人点切段转写，`verbose_json` 返回每段 `speaker` 及原始 `speaker_segments`（未配置 `DIARIZER_MODEL_DIR` 时返回 503）。
 
 不支持 `audio_address`、`prompt`、`hotwords`、`temperature`、`word_timestamps`、`timestamp_granularities[]` 等历史字段。未知或重复字段返回 400；超限 413、满载 429、推理失败 502。没有 HTTP 心跳，代理须允许等待完整结果。
 
