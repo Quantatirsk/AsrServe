@@ -35,6 +35,15 @@ def _normalize_base_url(base_url: str) -> str:
     return cleaned
 
 
+def _normalize_base_urls(base_url: str) -> tuple[str, ...]:
+    if not isinstance(base_url, str):
+        raise ValueError("base_url must be a string")
+    parts = [item.strip() for item in base_url.split(",") if item.strip()]
+    if not parts:
+        raise ValueError(f"Invalid vLLM base_url: {base_url!r}")
+    return tuple(_normalize_base_url(part) for part in parts)
+
+
 def _encode_wav_pcm16(pcm: np.ndarray) -> bytes:
     if not np.all(np.isfinite(pcm)):
         raise BackendError("Clip PCM contains non-finite samples")
@@ -111,7 +120,8 @@ class VllmBackend:
         if health_timeout <= 0 or probe_timeout <= 0:
             raise ValueError("timeouts must be positive")
 
-        self._base_url = _normalize_base_url(base_url)
+        self._base_urls = _normalize_base_urls(base_url)
+        self._base_url = self._base_urls[0]
         self._api_key = api_key.strip() if isinstance(api_key, str) else ""
         self._health_timeout = health_timeout
         self._probe_timeout = probe_timeout
@@ -124,19 +134,28 @@ class VllmBackend:
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
 
+        per_client_conn = max(
+            (max_concurrency + len(self._base_urls) - 1) // len(self._base_urls) + 4, 16
+        )
         limits = httpx.Limits(
-            max_connections=max(max_concurrency + 4, 16),
-            max_keepalive_connections=max(max_concurrency + 2, 8),
+            max_connections=per_client_conn,
+            max_keepalive_connections=max(per_client_conn - 2, 8),
         )
-        self._client = httpx.AsyncClient(
-            base_url=f"{self._base_url}/",
-            headers=headers,
-            timeout=timeout,
-            limits=limits,
-            transport=transport,
-            trust_env=False,
-            follow_redirects=False,
-        )
+        self._clients = [
+            httpx.AsyncClient(
+                base_url=f"{url}/",
+                headers=headers,
+                timeout=timeout,
+                limits=limits,
+                transport=transport,
+                trust_env=False,
+                follow_redirects=False,
+            )
+            for url in self._base_urls
+        ]
+        self._client = self._clients[0]
+        self._inflight = [0] * len(self._clients)
+        self._rr_cursor = 0
 
     def _ensure_open(self) -> None:
         if self._closed:
@@ -148,8 +167,24 @@ class VllmBackend:
             detail = detail.replace(self._api_key, "[REDACTED]")
         return detail
 
+    def _pick_client_index(self) -> int:
+        n = len(self._clients)
+        if n == 1:
+            return 0
+        start = self._rr_cursor % n
+        best = start
+        best_load = self._inflight[start]
+        for offset in range(1, n):
+            idx = (start + offset) % n
+            load = self._inflight[idx]
+            if load < best_load:
+                best = idx
+                best_load = load
+        self._rr_cursor = (best + 1) % n
+        return best
+
     async def start(self) -> None:
-        """Verify vLLM readiness with a real short-audio transcription probe."""
+        """Verify all configured worker endpoints with a real short-audio probe."""
         self._ensure_open()
         probe = Clip(
             id=0,
@@ -158,17 +193,32 @@ class VllmBackend:
             pcm=np.zeros(PROBE_SAMPLES, dtype=np.float32),
             language=None,
         )
-        await self._decode_one(probe, timeout=self._probe_timeout)
+        if len(self._clients) == 1:
+            await self._decode_one(probe, timeout=self._probe_timeout, client_index=0)
+            return
+        await asyncio.gather(
+            *(
+                self._decode_one(probe, timeout=self._probe_timeout, client_index=i)
+                for i in range(len(self._clients))
+            )
+        )
 
     async def healthy(self) -> bool:
         """Lightweight liveness check that does not occupy the inference queue."""
         if self._closed:
             return False
-        try:
-            response = await self._client.get(HEALTH_PATH, timeout=self._health_timeout)
-        except httpx.HTTPError:
-            return False
-        return response.status_code == 200
+
+        async def _check(client: httpx.AsyncClient) -> bool:
+            try:
+                response = await client.get(HEALTH_PATH, timeout=self._health_timeout)
+            except httpx.HTTPError:
+                return False
+            return response.status_code == 200
+
+        if len(self._clients) == 1:
+            return await _check(self._clients[0])
+        results = await asyncio.gather(*(_check(c) for c in self._clients))
+        return any(results)
 
     async def decode_batch(self, clips: list[Clip]) -> list[Hypothesis]:
         """Decode clips with bounded concurrency while strictly preserving input order."""
@@ -213,6 +263,7 @@ class VllmBackend:
         clip: Clip,
         *,
         timeout: float | httpx.Timeout | None = None,
+        client_index: int | None = None,
     ) -> Hypothesis:
         self._ensure_open()
         wav_bytes = _encode_wav_pcm16(clip.pcm)
@@ -230,8 +281,11 @@ class VllmBackend:
 
         async with self._semaphore:
             self._ensure_open()
+            idx = self._pick_client_index() if client_index is None else client_index
+            client = self._clients[idx]
+            self._inflight[idx] += 1
             try:
-                async with self._client.stream(
+                async with client.stream(
                     "POST",
                     TRANSCRIPTIONS_PATH,
                     **request_kwargs,
@@ -250,6 +304,8 @@ class VllmBackend:
                 raise BackendError("vLLM transcription timed out") from exc
             except httpx.HTTPError as exc:
                 raise BackendError(f"vLLM HTTP request failed: {type(exc).__name__}") from exc
+            finally:
+                self._inflight[idx] -= 1
 
         try:
             payload = json.loads(body.decode("utf-8"))
@@ -270,4 +326,4 @@ class VllmBackend:
         if self._closed:
             return
         self._closed = True
-        await self._client.aclose()
+        await asyncio.gather(*(client.aclose() for client in self._clients))

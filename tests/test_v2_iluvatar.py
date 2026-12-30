@@ -340,3 +340,38 @@ def test_iluvatar_torch_ops_padding_equivalence() -> None:
     }
     assert ixf_out.shape == (1, 8, 17, 160)
     assert torch.allclose(ixf_out.float(), unpadded_out.float(), atol=1e-2, rtol=1e-2)
+
+
+def test_multi_worker_vllm_backend_load_balances_across_dual_iluvatar_gpus() -> None:
+    """Verify comma-separated VLLM_URL probes both workers and distributes clips across 2 GPUs."""
+    seen_hosts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        seen_hosts.append(request.url.host)
+        return httpx.Response(
+            200, json={"text": f"from:{request.url.host}", "finish_reason": "eos"}
+        )
+
+    urls = "http://worker-0:8000,http://worker-1:8000"
+    settings = Settings(backend="vllm", vllm_url=urls, vllm_max_concurrency=32)
+    assert settings.vllm_max_concurrency == 32
+
+    async def scenario() -> None:
+        backend = VllmBackend(urls, transport=httpx.MockTransport(handler), max_concurrency=32)
+        try:
+            await backend.start()
+            assert set(seen_hosts) == {"worker-0", "worker-1"}
+            seen_hosts.clear()
+            assert await backend.healthy() is True
+
+            clips = [Clip(i, 0, 1600, np.zeros(1600, dtype=np.float32), "zh") for i in range(1, 7)]
+            hyps = await backend.decode_batch(clips)
+            assert [h.id for h in hyps] == list(range(1, 7))
+            assert seen_hosts.count("worker-0") == 3
+            assert seen_hosts.count("worker-1") == 3
+        finally:
+            await backend.close()
+
+    asyncio.run(scenario())
