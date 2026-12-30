@@ -14,6 +14,7 @@ from app.api.security import authorize
 from app.backends.protocol import MODEL, Backend, BackendError, BusyError
 from app.config import Settings
 from app.core.scheduler import Scheduler
+from app.diarization.protocol import Diarizer, DiarizerError
 
 STATIC = Path(__file__).with_name("static")
 
@@ -32,13 +33,35 @@ def make_backend(settings: Settings) -> Backend:
     )
 
 
-def create_app(settings: Settings | None = None, *, backend: Backend | None = None) -> FastAPI:
+def make_diarizer(settings: Settings) -> Diarizer | None:
+    if settings.diarizer_url:
+        from app.diarization.http_client import HttpDiarizer
+
+        return HttpDiarizer(
+            settings.diarizer_url,
+            settings.diarizer_api_key,
+            max_concurrency=settings.diarizer_max_concurrency,
+        )
+    if settings.diarizer_model_dir:
+        from app.diarization.local import LocalDiarizer
+
+        return LocalDiarizer(settings.diarizer_model_dir)
+    return None
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    backend: Backend | None = None,
+    diarizer: Diarizer | None = None,
+) -> FastAPI:
     settings = settings or Settings.from_env()
     local = settings.backend == "mlx"
 
     @asynccontextmanager
     async def lifespan(api: FastAPI):
         model = backend if backend is not None else make_backend(settings)
+        active_diarizer = diarizer if diarizer is not None else make_diarizer(settings)
         scheduler = Scheduler(
             model,
             workers=1 if local else settings.scheduler_workers,
@@ -46,14 +69,19 @@ def create_app(settings: Settings | None = None, *, backend: Backend | None = No
             interruptible=not local,
         )
         api.state.scheduler = scheduler
+        api.state.diarizer = active_diarizer
         api.state.file_slots = asyncio.Semaphore(2 if local else settings.file_slots)
         api.state.stream_slots = asyncio.Semaphore(1 if local else settings.stream_slots)
         try:
             await model.start()
+            if active_diarizer is not None:
+                await active_diarizer.start()
             scheduler.start()
             yield
         finally:
             await scheduler.close()
+            if active_diarizer is not None:
+                await active_diarizer.close()
             await model.close()
 
     api = FastAPI(
@@ -76,6 +104,10 @@ def create_app(settings: Settings | None = None, *, backend: Backend | None = No
             {"detail": "Decode failed or was truncated; no partial result returned"}, 502
         )
 
+    @api.exception_handler(DiarizerError)
+    async def diarizer_failed(request: Request, exc: DiarizerError):
+        return JSONResponse({"detail": "Speaker diarization failed"}, 502)
+
     @api.exception_handler(ClientDisconnect)
     async def disconnected(request: Request, exc: ClientDisconnect):
         return JSONResponse({"detail": "Client disconnected"}, 499)
@@ -84,6 +116,8 @@ def create_app(settings: Settings | None = None, *, backend: Backend | None = No
     async def health():
         scheduler = api.state.scheduler
         ready = await scheduler.backend.healthy()
+        active_diarizer = getattr(api.state, "diarizer", None)
+        diarizer_ready = await active_diarizer.healthy() if active_diarizer is not None else False
         return JSONResponse(
             {
                 "ready": ready,
@@ -92,6 +126,10 @@ def create_app(settings: Settings | None = None, *, backend: Backend | None = No
                 "backend": settings.backend,
                 "queued": scheduler.pending,
                 "active": scheduler.active,
+                "diarization": {
+                    "enabled": active_diarizer is not None,
+                    "ready": diarizer_ready,
+                },
             },
             status_code=200 if ready else 503,
         )

@@ -16,6 +16,11 @@ services:
       args:
         COREX_BASE_IMAGE: "${COREX_BASE_IMAGE:-dev-community-acr-registry.cn-shanghai.cr.aliyuncs.com/dev-community/vllm-iluvatar:0.31.0-corex5.0.0}"
 
+  diarizer:
+    build:
+      context: .
+      dockerfile: Dockerfile.diarizer
+
   api:
     build:
       context: .
