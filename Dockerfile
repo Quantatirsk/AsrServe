@@ -13,8 +13,10 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --no-install-project \
     && uv pip install --python /opt/venv/bin/python \
        --index-url "${PYTORCH_CPU_INDEX_URL}" \
-       --extra-index-url "${PIP_INDEX_URL}" \
-       "torch>=2.5,<3" "safetensors>=0.5,<1" \
+       "torch>=2.5,<3" \
+    && uv pip install --python /opt/venv/bin/python \
+       --index-url "${PIP_INDEX_URL}" \
+       "safetensors>=0.5,<1" \
     && uv pip check --python /opt/venv/bin/python
 
 FROM python:3.12-slim-bookworm
