@@ -370,18 +370,8 @@
         for (const item of items) {
           const piece = (item.text || "").trim();
           if (!piece) continue;
-          if (item.speaker) {
-            if (lines.length && lines[lines.length - 1].speaker === item.speaker) {
-              const prev = lines[lines.length - 1].text;
-              const sp =
-                prev &&
-                !/[\s\u3000-\u9fff\uff00-\uffef]$/u.test(prev) &&
-                !/^[\s.,!?;:)\]}\u3000-\u9fff\uff00-\uffef]/u.test(piece);
-              lines[lines.length - 1].text = prev + (sp ? " " : "") + piece;
-            } else {
-              lines.push({ speaker: item.speaker, text: piece });
-            }
-          } else if (lines.length && !lines[lines.length - 1].speaker) {
+          const speaker = item.speaker || null;
+          if (lines.length && lines[lines.length - 1].speaker === speaker) {
             const prev = lines[lines.length - 1].text;
             const sp =
               prev &&
@@ -389,7 +379,7 @@
               !/^[\s.,!?;:)\]}\u3000-\u9fff\uff00-\uffef]/u.test(piece);
             lines[lines.length - 1].text = prev + (sp ? " " : "") + piece;
           } else {
-            lines.push({ speaker: null, text: piece });
+            lines.push({ speaker, text: piece });
           }
         }
         return lines.map((l) => (l.speaker ? `[${l.speaker}] ${l.text}` : l.text)).join("\n");

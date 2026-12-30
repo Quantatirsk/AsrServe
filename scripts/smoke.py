@@ -81,6 +81,7 @@ async def smoke(url: str, path: Path, language: str, realtime: bool):
 
         sender = asyncio.create_task(send())
         seen = set()
+        speakers = 0
         text = ""
         first = None
         try:
@@ -93,12 +94,20 @@ async def smoke(url: str, path: Path, language: str, realtime: bool):
                     if not seen or text != event["text"]:
                         raise ValueError("Missing or inconsistent finals")
                     await sender
-                    print(
+                    summary = (
                         f"1x replay: {len(seen)} finals, first preview after {first}s from file start"
                         if first
                         else f"1x replay: {len(seen)} finals, no preview"
                     )
+                    if speakers:
+                        summary += f", {speakers} speaker events"
+                    print(summary)
                     return
+                if kind == "speaker":
+                    if event["id"] not in seen:
+                        raise ValueError("Speaker arrived before final")
+                    speakers += 1
+                    continue
                 if event["id"] in seen:
                     raise ValueError("Event arrived after final")
                 if kind == "partial" and first is None and event["text"]:

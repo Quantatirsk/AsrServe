@@ -8,7 +8,7 @@
 
 | 服务 | 镜像 / 启动命令 | 职责与依赖 |
 | --- | --- | --- |
-| `api`（默认 `127.0.0.1:18003`，可通过 `API_BIND_ADDR` 覆盖） | `asrserve-ascend:local` / `python3 start.py` | 网关（FFmpeg 多格式解码、16 kHz 重采样、自适应切段、准实时状态机、多 Worker 负载均衡）+ **进程内 CPU Nemotron 说话人分离**（设置 `TORCH_DEVICE_BACKEND_AUTOLOAD=0`，不挂载 NPU，设 `init: false` 兼容宿主机仅 root 可执行的 `docker-init`） |
+| `api`（默认 `127.0.0.1:18003`，可通过 `API_BIND_ADDR` 覆盖） | `asrserve-ascend:local` / `python3 start.py` | 网关（FFmpeg 多格式解码、16 kHz 重采样、自适应切段、准实时状态机、多 Worker 负载均衡）+ **进程内 CPU Nemotron 说话人分离**（`user: "65534:65534"`、`entrypoint: []`、`HOME=/tmp`、`TORCH_DEVICE_BACKEND_AUTOLOAD=0`，不挂载 NPU，设 `init: false` 兼容宿主机仅 root 可执行的 `docker-init`） |
 | `worker-0` / `worker-1`（仅内网 `:8000`） | `asrserve-ascend:local` / `python3 -m worker.server` | 基于 `quay.io/ascend/vllm-ascend:v0.30.0.post2`（`linux/arm64`）内置 CANN 9.2.1 与 `torch_npu`，各透传单张物理卡（`/dev/davinci${ASCEND_NPU_0}` 与 `/dev/davinci${ASCEND_NPU_1}`），容器内逻辑索引固定为 `npu:0`，直接通过 `safetensors` + 纯 Python 分词器加载原版 Cohere 2B BF16 权重 |
 
 ### 针对 910B DaVinci 算子与实机运行的专门优化

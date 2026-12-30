@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import io
+import threading
+import time
 import wave
 from collections import deque
 
@@ -421,10 +423,20 @@ def test_realtime_session_clear_closes_diarizer_and_drops_stale_speakers():
 
 
 class _FakeLocalStream:
-    def __init__(self, *, fail_on_advance: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        fail_on_advance: bool = False,
+        block_event: threading.Event | None = None,
+        block_on_finish: threading.Event | None = None,
+        active_counter: list[int] | None = None,
+    ) -> None:
         self.samples = 0
         self.pending: deque[tuple[int, int, int]] = deque()
         self.fail_on_advance = fail_on_advance
+        self.block_event = block_event
+        self.block_on_finish = block_on_finish
+        self.active_counter = active_counter
 
     def feed(self, pcm: np.ndarray) -> None:
         self.samples += len(pcm)
@@ -433,9 +445,18 @@ class _FakeLocalStream:
         self.pending.append((segment_id, start_sample, end_sample))
 
     def advance(self) -> list[tuple[int, str | None]]:
-        if self.fail_on_advance:
-            raise RuntimeError("nemotron error")
-        return self.ready()
+        if self.active_counter is not None:
+            self.active_counter[0] += 1
+            self.active_counter[1] = max(self.active_counter[1], self.active_counter[0])
+        try:
+            if self.block_event is not None:
+                self.block_event.wait(timeout=5.0)
+            if self.fail_on_advance:
+                raise RuntimeError("nemotron error")
+            return self.ready()
+        finally:
+            if self.active_counter is not None:
+                self.active_counter[0] -= 1
 
     def ready(self) -> list[tuple[int, str | None]]:
         out: list[tuple[int, str | None]] = []
@@ -445,6 +466,8 @@ class _FakeLocalStream:
         return out
 
     def finish(self) -> list[tuple[int, str | None]]:
+        if self.block_on_finish is not None:
+            self.block_on_finish.wait(timeout=5.0)
         out: list[tuple[int, str | None]] = []
         while self.pending:
             seg_id, _, _ = self.pending.popleft()
@@ -453,20 +476,44 @@ class _FakeLocalStream:
 
 
 class _FakeLocalEngine:
-    def __init__(self, *, fail_stream: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        fail_stream: bool = False,
+        block_event: threading.Event | None = None,
+        block_on_finish: threading.Event | None = None,
+        active_counter: list[int] | None = None,
+    ) -> None:
         self.fail_stream = fail_stream
+        self.block_event = block_event
+        self.block_on_finish = block_on_finish
+        self.active_counter = active_counter
 
     def diarize_pcm(self, pcm: np.ndarray) -> list[SpeakerSpan]:
-        if len(pcm) == 0:
-            return []
-        mid = len(pcm) // 2
-        return [
-            SpeakerSpan(0, mid, "说话人1", 0.95),
-            SpeakerSpan(mid, len(pcm), "说话人2", 0.9),
-        ]
+        if self.active_counter is not None:
+            self.active_counter[0] += 1
+            self.active_counter[1] = max(self.active_counter[1], self.active_counter[0])
+        try:
+            if self.block_event is not None:
+                self.block_event.wait(timeout=5.0)
+            if len(pcm) == 0:
+                return []
+            mid = len(pcm) // 2
+            return [
+                SpeakerSpan(0, mid, "说话人1", 0.95),
+                SpeakerSpan(mid, len(pcm), "说话人2", 0.9),
+            ]
+        finally:
+            if self.active_counter is not None:
+                self.active_counter[0] -= 1
 
     def create_stream(self) -> _FakeLocalStream:
-        return _FakeLocalStream(fail_on_advance=self.fail_stream)
+        return _FakeLocalStream(
+            fail_on_advance=self.fail_stream,
+            block_event=self.block_event,
+            block_on_finish=self.block_on_finish,
+            active_counter=self.active_counter,
+        )
 
 
 def test_local_diarizer_offline_and_streaming_lifecycle():
@@ -495,6 +542,103 @@ def test_local_diarizer_offline_and_streaming_lifecycle():
 
         await diarizer.close()
         assert await diarizer.healthy() is False
+
+    asyncio.run(run())
+
+
+def test_local_diarizer_bounds_queue_shares_semaphore_and_times_out_finish():
+    async def run():
+        # 1. Queue overflow degrades remaining tracked segments to None without blocking
+        gate = threading.Event()
+        diarizer = LocalDiarizer(
+            "/unused",
+            engine=_FakeLocalEngine(block_event=gate),
+            stream_queue_size=2,
+            stream_finish_timeout=0.5,
+        )
+        stream = diarizer.open_stream()
+        await stream.feed(_speech(0.1))  # picked up by worker and blocked on gate
+        await asyncio.sleep(0.02)
+        await stream.track(1, 0, 1600)
+        await stream.feed(_speech(0.1))
+        await stream.feed(_speech(0.1))  # exceeds max_queue_size=2 -> degrades cleanly
+        labels = await stream.finish()
+        gate.set()
+        assert labels == [(1, None)]
+        await stream.close()
+
+        # 2. Finish timeout degrades remaining segments promptly
+        finish_gate = threading.Event()
+        slow_diarizer = LocalDiarizer(
+            "/unused",
+            engine=_FakeLocalEngine(block_on_finish=finish_gate),
+            stream_finish_timeout=0.05,
+        )
+        slow_stream = slow_diarizer.open_stream()
+        await slow_stream.track(7, 0, 1600)
+        t0 = time.monotonic()
+        timed_out = await slow_stream.finish()
+        elapsed = time.monotonic() - t0
+        finish_gate.set()
+        assert timed_out == [(7, None)]
+        assert elapsed < 1.0
+        await slow_stream.close()
+
+        # 3. Shared semaphore caps offline + streaming concurrency together
+        counter = [0, 0]
+        shared_gate = threading.Event()
+        capped = LocalDiarizer(
+            "/unused",
+            engine=_FakeLocalEngine(block_event=shared_gate, active_counter=counter),
+            max_concurrency=1,
+        )
+        s = capped.open_stream()
+        await s.feed(_speech(0.1))
+        offline_task = asyncio.create_task(capped.diarize(_speech(0.2)))
+        await asyncio.sleep(0.03)
+        shared_gate.set()
+        await offline_task
+        await s.finish()
+        await s.close()
+        assert counter[1] == 1
+
+    asyncio.run(run())
+
+
+def test_realtime_session_times_out_stalled_diarizer_finish_and_emits_done():
+    class SimpleScheduler:
+        async def decode(self, clips: list[Clip], *, priority: str = "final") -> list[Hypothesis]:
+            return [Hypothesis(c.id, "说完。", "eos") for c in clips]
+
+    class HangingDiarizerStream(FakeDiarizerStream):
+        async def finish(self) -> list[tuple[int, str | None]]:
+            await asyncio.sleep(5.0)
+            return []
+
+    async def run():
+        diarizer = FakeDiarizer(
+            stream_factory=lambda: HangingDiarizerStream(delay_samples=RATE * 60)
+        )
+        session = RealtimeSession(
+            SimpleScheduler(),
+            config=RealtimeConfig(
+                endpoint=EndpointConfig(speech_start_ms=60, pause_ms=200),
+                enable_previews=False,
+                diarizer_finish_timeout_s=0.05,
+            ),
+            diarizer=diarizer,
+        )
+        await session.push_audio(_speech(0.3))
+        t0 = time.monotonic()
+        text = await session.finish_turn()
+        elapsed = time.monotonic() - t0
+        assert text == "说完。"
+        assert elapsed < 1.0
+        assert diarizer.streams[0].closed is True
+        events = session.drain_events_nowait()
+        assert any(isinstance(e, SpeakerEvent) and e.speaker is None for e in events)
+        assert events[-1].__class__.__name__ == "DoneEvent"
+        await session.close()
 
     asyncio.run(run())
 

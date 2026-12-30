@@ -55,6 +55,7 @@ class RealtimeConfig:
     max_queued_audio_seconds: float = 60.0
     max_session_seconds: float = 3600.0
     max_turn_seconds: float = 3600.0
+    diarizer_finish_timeout_s: float = 10.0
 
     @property
     def first_preview_samples(self) -> int:
@@ -676,12 +677,17 @@ class RealtimeSession:
 
         if turn.diarizer_stream is not None:
             try:
-                final_labels = await turn.diarizer_stream.finish()
+                final_labels = await asyncio.wait_for(
+                    turn.diarizer_stream.finish(),
+                    timeout=self.config.diarizer_finish_timeout_s,
+                )
                 for seg_id, speaker in final_labels:
                     turn.pending_speaker_labels[seg_id] = speaker
             except Exception:
                 logger.warning("Realtime diarizer finish failed; degrading remaining labels")
                 turn.diarizer_failed = True
+                with suppress(Exception):
+                    await turn.diarizer_stream.close()
             self._drain_ready_speakers(turn, force_default=True)
         elif self._diarizer is not None and turn.awaiting_speaker_segments:
             self._drain_ready_speakers(turn, force_default=True)
