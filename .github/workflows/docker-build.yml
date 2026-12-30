@@ -24,9 +24,11 @@ jobs:
       - run: docker build -t asrserve-api:ci .
       - name: Linux gateway image runs offline with in-process diarizer and no GPU runtime
         run: |
-          docker run --network none asrserve-api:ci python -c '
+          docker run --network none -v "$PWD/tests:/app/tests:ro" asrserve-api:ci python -c '
           import importlib.util
           import diarizer.nemotron
           from app.main import app
+          from tests.test_nemotron_torch import verify_nemotron_engine
           assert not any(importlib.util.find_spec(p) for p in ("mlx", "transformers", "vllm"))
-          assert app.version.startswith("2.")'
+          assert app.version.startswith("2.")
+          verify_nemotron_engine()'

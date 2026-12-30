@@ -75,7 +75,7 @@ services:
       VLLM_URL: "${VLLM_URL:-http://cohere-vllm:8000}"
       VLLM_API_KEY: "${VLLM_API_KEY:-}"
       VLLM_MAX_CONCURRENCY: "${VLLM_MAX_CONCURRENCY:-16}"
-      DIARIZER_MODEL_DIR: "${DIARIZER_MODEL_DIR:-/app/models/nemotron-3-diarization}"
+      DIARIZER_MODEL_DIR: "${DIARIZER_MODEL_DIR-/app/models/nemotron-3-diarization}"
       DIARIZER_DEVICE: "${DIARIZER_DEVICE:-cpu}"
       DIARIZER_ATTN_IMPL: "${DIARIZER_ATTN_IMPL:-sdpa}"
       DIARIZER_STREAMING_MODE: "${DIARIZER_STREAMING_MODE:-low_latency}"

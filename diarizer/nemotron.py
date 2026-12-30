@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import math
-import threading
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -1072,7 +1071,6 @@ class NemotronDiarizerEngine:
                 f"Nemotron weight mismatch: missing={missing}, unexpected={unexpected}"
             )
         self.model.to(device=self.device, dtype=torch.float32).eval()
-        self._offline_lock = threading.Lock()
 
     def diarize_pcm(self, pcm: np.ndarray) -> list[SpeakerSpan]:
         """Run full-recording offline diarization on 16 kHz mono float32 PCM."""
@@ -1081,18 +1079,17 @@ class NemotronDiarizerEngine:
             raise ValueError("Diarization requires finite 1D mono float32 audio")
         if arr.size < self.extractor.win_length:
             return []
-        with self._offline_lock:
-            feats, mask, _ = self.extractor.extract(arr, is_streaming=False)
-            feats = feats.to(device=self.device, dtype=torch.float32)
-            mask = mask.to(device=self.device)
-            with torch.inference_mode():
-                logits, _ = self.model(feats, attention_mask=mask)
-            return extract_speaker_spans(
-                logits,
-                mask,
-                num_samples=len(arr),
-                hop_length=self.extractor.hop_length,
-            )
+        feats, mask, _ = self.extractor.extract(arr, is_streaming=False)
+        feats = feats.to(device=self.device, dtype=torch.float32)
+        mask = mask.to(device=self.device)
+        with torch.inference_mode():
+            logits, _ = self.model(feats, attention_mask=mask)
+        return extract_speaker_spans(
+            logits,
+            mask,
+            num_samples=len(arr),
+            hop_length=self.extractor.hop_length,
+        )
 
     def create_stream(self) -> NemotronStreamingSession:
         """Create an independent streaming diarization session sharing model weights."""
