@@ -1,4 +1,4 @@
-"""Native AsrServe 2.0 WebSocket streaming endpoint (WS /v2/stream)."""
+"""Native AsrServe WebSocket streaming endpoint (WS /v1/stream)."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ MAX_HANDSHAKE_BYTES = 4096
 MAX_FRAME_BYTES = RATE * 2 * 10  # Up to 10 s of 16 kHz PCM16 per WS frame.
 
 _ALLOWED_HANDSHAKE_KEYS = frozenset({"language", "api_key"})
-_REMOVED_V1_KEYS = frozenset(
+_UNSUPPORTED_KEYS = frozenset(
     {
         "context",
         "prompt",
@@ -66,9 +66,9 @@ def _parse_handshake(raw: str) -> tuple[str | None, str | None]:
 
     unknown = sorted(set(payload.keys()) - _ALLOWED_HANDSHAKE_KEYS)
     if unknown:
-        removed = [k for k in unknown if k in _REMOVED_V1_KEYS]
+        removed = [k for k in unknown if k in _UNSUPPORTED_KEYS]
         hint = (
-            " Prompts, hotwords, diarization and alignment options were removed in AsrServe 2.0."
+            " Prompts, hotwords, diarization and alignment options are not supported."
             if removed
             else ""
         )
@@ -111,8 +111,8 @@ async def _send_error(ws: WebSocket, code: str, message: str) -> None:
         )
 
 
-@router.websocket("/v2/stream")
-async def stream_v2(ws: WebSocket) -> None:
+@router.websocket("/v1/stream")
+async def stream(ws: WebSocket) -> None:
     await ws.accept()
 
     stream_slots: asyncio.Semaphore | None = getattr(ws.app.state, "stream_slots", None)
@@ -269,7 +269,7 @@ async def stream_v2(ws: WebSocket) -> None:
             await _send_error(ws, "session_timeout", "Session timed out")
             error_sent = True
     except Exception:
-        logger.exception("Unhandled error in /v2/stream")
+        logger.exception("Unhandled error in /v1/stream")
         close_code = 1011
         if not error_sent:
             await _send_error(ws, "stream_failed", "Realtime transcription failed")

@@ -1,4 +1,4 @@
-"""Tests for AsrServe 2.0 endpointing, realtime session state machine, and WS /v2/stream."""
+"""Tests for AsrServe 2.0 endpointing, realtime session state machine, and WS /v1/stream."""
 
 from __future__ import annotations
 
@@ -368,7 +368,7 @@ def test_session_truncated_final_fails_loudly():
 
 
 # ---------------------------------------------------------------------------
-# 3. WS /v2/stream FastAPI integration tests
+# 3. WS /v1/stream FastAPI integration tests
 # ---------------------------------------------------------------------------
 
 
@@ -395,7 +395,7 @@ def test_v2_stream_handshake_partial_final_done_and_auth(monkeypatch):
 
     with TestClient(app) as client:
         # Bad auth -> error + close 1008
-        with client.websocket_connect("/v2/stream") as ws:
+        with client.websocket_connect("/v1/stream") as ws:
             ws.send_json({"language": "zh", "api_key": "wrong"})
             err = ws.receive_json()
             assert err["type"] == "error"
@@ -405,7 +405,7 @@ def test_v2_stream_handshake_partial_final_done_and_auth(monkeypatch):
             assert exc_info.value.code == 1008
 
         # Valid auth -> ready -> partial -> final -> done
-        with client.websocket_connect("/v2/stream") as ws:
+        with client.websocket_connect("/v1/stream") as ws:
             ws.send_json({"language": "zh", "api_key": "secret"})
             ready = ws.receive_json()
             assert ready == {"type": "ready", "sample_rate": 16000}
@@ -453,14 +453,14 @@ def test_v2_stream_rejects_removed_v1_fields_and_invalid_inputs(monkeypatch):
             {"enable_speaker_diarization": True},
             {"language": "klingon"},
         ):
-            with client.websocket_connect("/v2/stream") as ws:
+            with client.websocket_connect("/v1/stream") as ws:
                 ws.send_json(bad_handshake)
                 err = ws.receive_json()
                 assert err["type"] == "error"
                 assert err["code"] == "invalid_config"
 
         # Odd PCM bytes -> invalid_audio
-        with client.websocket_connect("/v2/stream") as ws:
+        with client.websocket_connect("/v1/stream") as ws:
             ws.send_json({})
             assert ws.receive_json()["type"] == "ready"
             ws.send_bytes(b"odd")
@@ -469,7 +469,7 @@ def test_v2_stream_rejects_removed_v1_fields_and_invalid_inputs(monkeypatch):
             assert err["code"] == "invalid_audio"
 
         # Pure silence + end -> done with empty text, zero scheduler calls
-        with client.websocket_connect("/v2/stream") as ws:
+        with client.websocket_connect("/v1/stream") as ws:
             ws.send_json({})
             assert ws.receive_json()["type"] == "ready"
             ws.send_bytes(_f32_to_pcm16(_silence_f32(0.5)))
@@ -491,12 +491,12 @@ def test_v2_stream_slots_limit_and_release_and_backend_error(monkeypatch):
 
     app = _make_app(FakeScheduler(handler), slots=1)
     with TestClient(app) as client:
-        with client.websocket_connect("/v2/stream") as first:
+        with client.websocket_connect("/v1/stream") as first:
             first.send_json({})
             assert first.receive_json()["type"] == "ready"
 
             # Second concurrent stream must be rejected by stream_slots semaphore.
-            with client.websocket_connect("/v2/stream") as second:
+            with client.websocket_connect("/v1/stream") as second:
                 second.send_json({})
                 err = second.receive_json()
                 assert err["type"] == "error"
@@ -507,7 +507,7 @@ def test_v2_stream_slots_limit_and_release_and_backend_error(monkeypatch):
 
         # Slot released -> next stream works, and backend errors report cleanly.
         fail_backend = True
-        with client.websocket_connect("/v2/stream") as third:
+        with client.websocket_connect("/v1/stream") as third:
             third.send_json({})
             assert third.receive_json()["type"] == "ready"
             third.send_bytes(_f32_to_pcm16(_tone_f32(0.4)))
@@ -518,7 +518,7 @@ def test_v2_stream_slots_limit_and_release_and_backend_error(monkeypatch):
 
         # Slot still released even after backend error.
         fail_backend = False
-        with client.websocket_connect("/v2/stream") as fourth:
+        with client.websocket_connect("/v1/stream") as fourth:
             fourth.send_json({})
             assert fourth.receive_json()["type"] == "ready"
             fourth.send_text("end")
@@ -544,7 +544,7 @@ def test_v2_stream_disconnect_cancels_inflight_decode_and_releases_slot(monkeypa
     app = _make_app(FakeScheduler(handler), slots=1, realtime_config=cfg)
 
     with TestClient(app) as client:
-        with client.websocket_connect("/v2/stream") as ws:
+        with client.websocket_connect("/v1/stream") as ws:
             ws.send_json({})
             assert ws.receive_json()["type"] == "ready"
             ws.send_bytes(_f32_to_pcm16(_tone_f32(0.4)))
@@ -553,7 +553,7 @@ def test_v2_stream_disconnect_cancels_inflight_decode_and_releases_slot(monkeypa
         assert decode_cancelled
 
         # Verify slot was released after abrupt disconnect.
-        with client.websocket_connect("/v2/stream") as ws2:
+        with client.websocket_connect("/v1/stream") as ws2:
             ws2.send_json({})
             assert ws2.receive_json()["type"] == "ready"
             ws2.send_text("end")
@@ -635,14 +635,14 @@ def test_v2_stream_integration_with_real_scheduler_and_security():
 
     with TestClient(app) as client:
         # Missing API key rejected by real check_socket.
-        with client.websocket_connect("/v2/stream") as ws:
+        with client.websocket_connect("/v1/stream") as ws:
             ws.send_json({})
             err = ws.receive_json()
             assert err["type"] == "error"
             assert err["code"] == "unauthorized"
 
         # Valid API key in handshake succeeds end-to-end through real Scheduler.
-        with client.websocket_connect("/v2/stream") as ws:
+        with client.websocket_connect("/v1/stream") as ws:
             ws.send_json({"api_key": "tok-123", "language": "zh"})
             assert ws.receive_json() == {"type": "ready", "sample_rate": 16000}
             ws.send_bytes(_f32_to_pcm16(_tone_f32(0.4)))
