@@ -1,6 +1,9 @@
 FROM ghcr.io/astral-sh/uv:0.9.22 AS uv
 
 FROM python:3.12-slim-bookworm AS builder
+ARG TARGETARCH
+ARG PIP_INDEX_URL=https://pypi.org/simple
+ARG PYTORCH_CPU_INDEX_URL=https://download.pytorch.org/whl/cpu
 COPY --from=uv /uv /usr/local/bin/uv
 ENV UV_PROJECT_ENVIRONMENT=/opt/venv \
     UV_PYTHON_DOWNLOADS=never \
@@ -9,6 +12,16 @@ WORKDIR /app
 COPY pyproject.toml uv.lock /app/
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --no-install-project \
+    && if [ "${TARGETARCH}" = "amd64" ]; then \
+         uv pip install --python /opt/venv/bin/python \
+           --index-url "${PYTORCH_CPU_INDEX_URL}" \
+           --extra-index-url "${PIP_INDEX_URL}" \
+           "torch>=2.5,<3" "safetensors>=0.5,<1"; \
+       else \
+         uv pip install --python /opt/venv/bin/python \
+           --index-url "${PIP_INDEX_URL}" \
+           "torch>=2.5,<3" "safetensors>=0.5,<1"; \
+       fi \
     && uv pip check --python /opt/venv/bin/python
 
 FROM python:3.12-slim-bookworm
@@ -17,6 +30,8 @@ ENV PYTHONUNBUFFERED=1 \
     PATH=/opt/venv/bin:$PATH \
     ASR_BACKEND=vllm \
     VLLM_URL=http://cohere-vllm:8000 \
+    OMP_NUM_THREADS=4 \
+    OPENBLAS_NUM_THREADS=4 \
     HOST=0.0.0.0 \
     PORT=18003
 
@@ -31,6 +46,7 @@ COPY --from=builder /opt/venv /opt/venv
 WORKDIR /app
 COPY pyproject.toml uv.lock start.py /app/
 COPY app /app/app
+COPY diarizer /app/diarizer
 COPY vendor/cohere_mlx/LICENSE /app/vendor/cohere_mlx/LICENSE
 
 USER 65534:65534
