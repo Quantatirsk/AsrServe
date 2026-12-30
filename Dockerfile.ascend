@@ -1,4 +1,6 @@
-# Huawei Ascend 910B (linux/arm64 / aarch64) inference worker for Cohere Transcribe 2.0.
+# Unified Huawei Ascend 910B (linux/arm64 / aarch64) image for AsrServe:
+# provides Cohere Transcribe 2.0 NPU worker, HTTP/WS gateway API, and in-process
+# CPU Nemotron-3-Diarization in one single image (selected via container command).
 # v0.30.0.post2: multi-arch (arm64 + amd64) release verified on quay.io (2026-12-08).
 ARG VLLM_ASCEND_IMAGE=quay.io/ascend/vllm-ascend:v0.30.0.post2@sha256:8be1ea4d2f0774a003aae5925a9b7a41af53e8df630e3791214c6cd41c4ab838
 FROM ${VLLM_ASCEND_IMAGE}
@@ -18,27 +20,36 @@ ENV PYTHONUNBUFFERED=1 \
     OPENBLAS_NUM_THREADS=4 \
     COHERE_MODEL_DIR=/app/models/e7a14c47621a0b2f905fe22e42f601ac0e218201
 
+# Install ffmpeg for gateway multi-format audio decoding.
+RUN --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    apt-get -o Acquire::Retries=3 update \
+    && apt-get -o Acquire::Retries=3 install -y --no-install-recommends ffmpeg
+
 # Preserve pre-installed CANN torch + torch_npu wheels; never overwrite them from PyPI.
 RUN python3 -m pip freeze --exclude-editable > /tmp/ascend-constraints.txt \
     && (python3 -m pip check || true) | sort > /tmp/pip-check-before.txt \
     && python3 -m pip install --no-cache-dir -c /tmp/ascend-constraints.txt \
-        fastapi uvicorn python-multipart safetensors numpy \
+        fastapi uvicorn httpx websockets soxr python-multipart safetensors numpy \
     && (python3 -m pip check || true) | sort > /tmp/pip-check-after.txt \
     && diff -u /tmp/pip-check-before.txt /tmp/pip-check-after.txt \
     && rm -f /tmp/ascend-constraints.txt /tmp/pip-check-before.txt /tmp/pip-check-after.txt
 
 WORKDIR /app
-COPY app/__init__.py /app/app/__init__.py
-COPY app/backends/assets.py app/backends/protocol.py /app/app/backends/
-COPY vendor/cohere_mlx/LICENSE vendor/cohere_mlx/tokenizer.py /app/vendor/cohere_mlx/
+COPY start.py /app/start.py
+COPY app /app/app
+COPY diarizer /app/diarizer
 COPY worker /app/worker
+COPY vendor/cohere_mlx/LICENSE vendor/cohere_mlx/tokenizer.py /app/vendor/cohere_mlx/
 
-# Verify module imports against the CANN HAL stub (real NPU driver is mounted at runtime).
+# Verify both NPU worker imports (against CANN HAL stub) and CPU gateway + diarizer imports.
 RUN hal="$(find /usr/local/Ascend -name libascend_hal.so -print -quit 2>/dev/null || true)" \
     && LD_LIBRARY_PATH="$(dirname "${hal:-.}"):${LD_LIBRARY_PATH:-}" \
-       python3 -B -c "import torch, torch_npu, worker.ascend, worker.cohere_torch, worker.server; print(torch.__version__)"
+       python3 -B -c "import torch, torch_npu, worker.ascend, worker.cohere_torch, worker.server; print('worker torch:', torch.__version__)" \
+    && TORCH_DEVICE_BACKEND_AUTOLOAD=0 \
+       python3 -B -c "import torch, diarizer.nemotron, app.main; print('api+diarizer ok:', app.main.app.version)"
 
-EXPOSE 8000
+EXPOSE 8000 18003
 
 HEALTHCHECK --interval=15s --timeout=5s --start-period=180s --retries=12 \
     CMD ["python3", "-c", "import os, sys, urllib.request; port = os.environ.get('WORKER_PORT', '8000'); opener = urllib.request.build_opener(urllib.request.ProxyHandler({})); resp = opener.open(f'http://127.0.0.1:{port}/health', timeout=4); sys.exit(0 if resp.status == 200 else 1)"]

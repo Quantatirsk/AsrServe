@@ -34,19 +34,18 @@ def make_backend(settings: Settings) -> Backend:
 
 
 def make_diarizer(settings: Settings) -> Diarizer | None:
-    if settings.diarizer_url:
-        from app.diarization.http_client import HttpDiarizer
+    if not settings.diarizer_model_dir:
+        return None
+    from app.diarization.local import LocalDiarizer
 
-        return HttpDiarizer(
-            settings.diarizer_url,
-            settings.diarizer_api_key,
-            max_concurrency=settings.diarizer_max_concurrency,
-        )
-    if settings.diarizer_model_dir:
-        from app.diarization.local import LocalDiarizer
-
-        return LocalDiarizer(settings.diarizer_model_dir)
-    return None
+    return LocalDiarizer(
+        settings.diarizer_model_dir,
+        device=settings.diarizer_device,
+        attn_impl=settings.diarizer_attn_impl,
+        streaming_mode=settings.diarizer_streaming_mode,
+        cpu_threads=settings.diarizer_cpu_threads,
+        max_concurrency=settings.diarizer_max_concurrency,
+    )
 
 
 def create_app(

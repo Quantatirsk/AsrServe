@@ -4,12 +4,12 @@
 
 ## 架构设计
 
-默认采用 **双卡独立 Worker（`worker-0` + `worker-1`）+ 单网关（`api`）** 架构，通过网关内置的最小在途连接数均衡器将并发请求分发至两张物理 910B NPU：
+默认采用 **单镜像多角色**（统一使用 `asrserve-ascend:local`，由 [Dockerfile.ascend](../Dockerfile.ascend) 构建）：`worker-0` + `worker-1` 各绑定一张 910B NPU 跑 Cohere 转写，`api` 不挂 NPU、在 CPU 上运行网关与进程内 Nemotron 说话人分离（离线文件 + 实时流式）：
 
-| 服务 | 镜像 / 构建文件 | 职责与依赖 |
+| 服务 | 镜像 / 启动命令 | 职责与依赖 |
 | --- | --- | --- |
-| `api`（默认 `127.0.0.1:18003`，可通过 `API_BIND_ADDR` 覆盖） | `asrserve-v2-ascend-api:local` / [Dockerfile](../Dockerfile) | 纯 Python 3.12 + FFmpeg 网关（多格式解码、16 kHz 重采样、自适应切段、准实时状态机、多 Worker 负载均衡），**零 `torch` / `torch_npu` / `vllm` 依赖**，以非 root 用户运行并设 `init: false` 兼容宿主机仅 root 可执行的 `docker-init` |
-| `worker-0` / `worker-1`（仅内网 `:8000`） | `asrserve-v2-ascend-worker:local` / [Dockerfile.ascend](../Dockerfile.ascend) | 基于 `quay.io/ascend/vllm-ascend:v0.30.0.post2`（`linux/arm64`）内置 CANN 9.2.1 与 `torch_npu`，各透传单张物理卡（`/dev/davinci${ASCEND_NPU_0}` 与 `/dev/davinci${ASCEND_NPU_1}`），容器内逻辑索引固定为 `npu:0`，直接通过 `safetensors` + 纯 Python 分词器加载原版 Cohere 2B BF16 权重 |
+| `api`（默认 `127.0.0.1:18003`，可通过 `API_BIND_ADDR` 覆盖） | `asrserve-ascend:local` / `python3 start.py` | 网关（FFmpeg 多格式解码、16 kHz 重采样、自适应切段、准实时状态机、多 Worker 负载均衡）+ **进程内 CPU Nemotron 说话人分离**（设置 `TORCH_DEVICE_BACKEND_AUTOLOAD=0`，不挂载 NPU，设 `init: false` 兼容宿主机仅 root 可执行的 `docker-init`） |
+| `worker-0` / `worker-1`（仅内网 `:8000`） | `asrserve-ascend:local` / `python3 -m worker.server` | 基于 `quay.io/ascend/vllm-ascend:v0.30.0.post2`（`linux/arm64`）内置 CANN 9.2.1 与 `torch_npu`，各透传单张物理卡（`/dev/davinci${ASCEND_NPU_0}` 与 `/dev/davinci${ASCEND_NPU_1}`），容器内逻辑索引固定为 `npu:0`，直接通过 `safetensors` + 纯 Python 分词器加载原版 Cohere 2B BF16 权重 |
 
 ### 针对 910B DaVinci 算子与实机运行的专门优化
 
@@ -29,11 +29,11 @@
 在有网络的机器拉取原版权重（**使用原版 `CohereLabs/cohere-transcribe-2.0`，不要混用 `-vllm` 重打包仓库或 MLX 量化文件**）：
 
 ```bash
-python3 -m scripts.prepare_models --download-only
-python3 -m scripts.prepare_models --verify
+python3 -m scripts.prepare_models --download-only --with-diarizer
+python3 -m scripts.prepare_models --verify --with-diarizer
 ```
 
-离线部署时，将校验通过的 `models/e7a14c47621a0b2f905fe22e42f601ac0e218201/` 复制到宿主机目录，并通过 `.env` 中的 `ASRSERVE_MODELS_DIR`（默认 `./models`）挂载。
+离线部署时，将校验通过的 `models/e7a14c47621a0b2f905fe22e42f601ac0e218201/` 与 `models/nemotron-3-diarization/` 复制到宿主机目录，并通过 `.env` 中的 `ASRSERVE_MODELS_DIR`（默认 `./models`）挂载。
 
 ### 2. 配置 `.env` 并检查宿主机环境
 
@@ -45,11 +45,10 @@ cp .env.example .env
 
 ### 3. 启动服务
 
-**方式 A — 离线镜像直接启动（默认推荐）**：
+**方式 A — 单镜像离线直接启动（默认推荐）**：
 
 ```bash
-docker load -i asrserve-v2-ascend-worker-arm64.tar.gz
-docker load -i asrserve-v2-ascend-api-arm64.tar.gz
+docker load -i asrserve-ascend-arm64.tar.gz
 docker compose config --quiet
 docker compose up -d
 docker compose logs -f worker-0 worker-1 api

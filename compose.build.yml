@@ -1,27 +1,17 @@
-# Optional source-build overlay for Ascend 910B (aarch64):
-#   docker compose -f compose.yml -f compose.build.yml build
+# Optional source-build overlay for Ascend 910B (aarch64) single unified image:
+#   docker compose -f compose.yml -f compose.build.yml build worker-0
 #   docker compose -f compose.yml -f compose.build.yml up -d --build
+x-ascend-build: &ascend-build
+  build:
+    context: .
+    dockerfile: Dockerfile.ascend
+    args:
+      VLLM_ASCEND_IMAGE: "${VLLM_ASCEND_IMAGE:-quay.io/ascend/vllm-ascend:v0.30.0.post2@sha256:8be1ea4d2f0774a003aae5925a9b7a41af53e8df630e3791214c6cd41c4ab838}"
+
 services:
   worker-0:
-    build:
-      context: .
-      dockerfile: Dockerfile.ascend
-      args:
-        VLLM_ASCEND_IMAGE: "${VLLM_ASCEND_IMAGE:-quay.io/ascend/vllm-ascend:v0.30.0.post2@sha256:8be1ea4d2f0774a003aae5925a9b7a41af53e8df630e3791214c6cd41c4ab838}"
-
+    <<: *ascend-build
   worker-1:
-    build:
-      context: .
-      dockerfile: Dockerfile.ascend
-      args:
-        VLLM_ASCEND_IMAGE: "${VLLM_ASCEND_IMAGE:-quay.io/ascend/vllm-ascend:v0.30.0.post2@sha256:8be1ea4d2f0774a003aae5925a9b7a41af53e8df630e3791214c6cd41c4ab838}"
-
-  diarizer:
-    build:
-      context: .
-      dockerfile: Dockerfile.diarizer
-
+    <<: *ascend-build
   api:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    <<: *ascend-build

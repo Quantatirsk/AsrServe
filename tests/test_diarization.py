@@ -7,7 +7,6 @@ import io
 import wave
 from collections import deque
 
-import httpx
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
@@ -15,13 +14,12 @@ from fastapi.testclient import TestClient
 from app.api import stream as stream_mod
 from app.backends.protocol import MAX_SAMPLES, RATE, Clip, Hypothesis
 from app.config import Settings
-from app.diarization.http_client import HttpDiarizer
+from app.diarization.local import LocalDiarizer
 from app.diarization.protocol import DiarizerError, SpeakerSpan
 from app.diarization.segmentation import build_speaker_cuts
 from app.main import create_app
 from app.realtime import EndpointConfig, RealtimeConfig, RealtimeSession, SpeakerEvent
 from diarizer.assets import FILES as DIARIZER_FILES
-from diarizer.server import DiarizerServerConfig, create_diarizer_app
 
 
 def _wav_bytes(samples: np.ndarray) -> bytes:
@@ -419,13 +417,14 @@ def test_realtime_session_clear_closes_diarizer_and_drops_stale_speakers():
     asyncio.run(run())
 
 
-# --- 4. Diarizer HTTP + WS server & HttpDiarizer adapter contract ---
+# --- 4. LocalDiarizer in-process adapter & settings ---
 
 
-class _FakeServerStream:
-    def __init__(self) -> None:
+class _FakeLocalStream:
+    def __init__(self, *, fail_on_advance: bool = False) -> None:
         self.samples = 0
         self.pending: deque[tuple[int, int, int]] = deque()
+        self.fail_on_advance = fail_on_advance
 
     def feed(self, pcm: np.ndarray) -> None:
         self.samples += len(pcm)
@@ -434,6 +433,8 @@ class _FakeServerStream:
         self.pending.append((segment_id, start_sample, end_sample))
 
     def advance(self) -> list[tuple[int, str | None]]:
+        if self.fail_on_advance:
+            raise RuntimeError("nemotron error")
         return self.ready()
 
     def ready(self) -> list[tuple[int, str | None]]:
@@ -451,7 +452,10 @@ class _FakeServerStream:
         return out
 
 
-class _FakeServerEngine:
+class _FakeLocalEngine:
+    def __init__(self, *, fail_stream: bool = False) -> None:
+        self.fail_stream = fail_stream
+
     def diarize_pcm(self, pcm: np.ndarray) -> list[SpeakerSpan]:
         if len(pcm) == 0:
             return []
@@ -461,61 +465,50 @@ class _FakeServerEngine:
             SpeakerSpan(mid, len(pcm), "说话人2", 0.9),
         ]
 
-    def create_stream(self) -> _FakeServerStream:
-        return _FakeServerStream()
+    def create_stream(self) -> _FakeLocalStream:
+        return _FakeLocalStream(fail_on_advance=self.fail_stream)
 
 
-def test_http_diarizer_adapter_against_diarizer_server_asgi():
+def test_local_diarizer_offline_and_streaming_lifecycle():
     async def run():
-        server_app = create_diarizer_app(
-            DiarizerServerConfig(api_key="diar-secret"),
-            engine=_FakeServerEngine(),
-        )
-        async with server_app.router.lifespan_context(server_app):
-            transport = httpx.ASGITransport(app=server_app)
-            bad_client = HttpDiarizer("http://diarizer:8001", api_key="wrong", transport=transport)
-            assert await bad_client.healthy() is False
-            with pytest.raises(DiarizerError):
-                await bad_client.diarize(_speech(1.0))
-            await bad_client.close()
+        diarizer = LocalDiarizer("/unused", engine=_FakeLocalEngine())
+        assert await diarizer.healthy() is True
+        spans = await diarizer.diarize(_speech(2.0))
+        assert [s.speaker for s in spans] == ["说话人1", "说话人2"]
 
-            client = HttpDiarizer(
-                "http://diarizer:8001", api_key="diar-secret", transport=transport
-            )
-            assert await client.healthy() is True
-            spans = await client.diarize(_speech(2.0))
-            assert len(spans) == 2
-            assert spans[0].speaker == "说话人1"
-            assert spans[1].speaker == "说话人2"
-            await client.close()
+        stream = diarizer.open_stream()
+        await stream.feed(_speech(0.5))
+        await stream.track(1, 0, 8000)
+        await stream.track(2, 8000, 16000)
+        labels = await stream.finish()
+        assert labels == [(1, "说话人1"), (2, "说话人2")]
+        await stream.close()
+
+        # Failing streaming engine degrades to None instead of raising
+        failing = LocalDiarizer("/unused", engine=_FakeLocalEngine(fail_stream=True))
+        bad_stream = failing.open_stream()
+        await bad_stream.track(1, 0, 8000)
+        await bad_stream.feed(_speech(0.5))
+        degraded = await bad_stream.finish()
+        assert degraded == [(1, None)]
+        await bad_stream.close()
+
+        await diarizer.close()
+        assert await diarizer.healthy() is False
 
     asyncio.run(run())
 
 
-def test_diarizer_server_websocket_stream():
-    server_app = create_diarizer_app(
-        DiarizerServerConfig(api_key="diar-secret"),
-        engine=_FakeServerEngine(),
-    )
-    with TestClient(server_app) as client:
-        with client.websocket_connect(
-            "/v1/diarize/stream", headers={"Authorization": "Bearer diar-secret"}
-        ) as ws:
-            assert ws.receive_json() == {"type": "ready", "sample_rate": RATE}
-            ws.send_bytes(_f32_to_pcm16(_speech(0.5)))
-            ws.send_json({"type": "track", "id": 1, "start_sample": 0, "end_sample": 8000})
-            assert ws.receive_json() == {"type": "speaker", "id": 1, "speaker": "说话人1"}
-            ws.send_json({"type": "track", "id": 2, "start_sample": 8000, "end_sample": 16000})
-            ws.send_json({"type": "end"})
-            assert ws.receive_json() == {"type": "speaker", "id": 2, "speaker": "说话人2"}
-            assert ws.receive_json() == {"type": "done"}
-
-
 def test_settings_and_diarizer_assets_validation():
-    cfg = Settings(backend="mlx", diarizer_url="http://diarizer:8001", diarizer_api_key="k")
-    assert cfg.diarizer_url == "http://diarizer:8001"
+    cfg = Settings(
+        backend="mlx",
+        diarizer_model_dir="/models/nemotron-3-diarization",
+        diarizer_cpu_threads=4,
+        diarizer_max_concurrency=2,
+    )
+    assert cfg.diarizer_model_dir == "/models/nemotron-3-diarization"
     with pytest.raises(ValueError):
-        Settings(backend="mlx", diarizer_url="ftp://bad")
+        Settings(backend="mlx", diarizer_cpu_threads=0)
     assert set(DIARIZER_FILES.keys()) == {
         "config.json",
         "processor_config.json",

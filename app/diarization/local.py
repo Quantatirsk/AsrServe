@@ -1,4 +1,4 @@
-"""Optional in-process CPU Nemotron adapter (for native macOS / single-process hosts)."""
+"""In-process pure-PyTorch Nemotron-3-Diarization adapter."""
 
 from __future__ import annotations
 
@@ -65,7 +65,7 @@ class LocalDiarizerStream:
         except asyncio.CancelledError:
             return
         except Exception:
-            logger.exception("Local realtime diarization failed; degrading remaining labels")
+            logger.exception("Realtime diarization failed; degrading remaining labels")
             self._degrade_pending()
 
     async def feed(self, pcm: np.ndarray) -> None:
@@ -109,7 +109,7 @@ class LocalDiarizerStream:
 
 
 class LocalDiarizer:
-    """In-process Nemotron-3-Diarization adapter loaded lazily during app lifespan."""
+    """In-process Nemotron-3-Diarization adapter loaded during app lifespan."""
 
     def __init__(
         self,
@@ -119,13 +119,18 @@ class LocalDiarizer:
         attn_impl: str = "sdpa",
         streaming_mode: str = "low_latency",
         cpu_threads: int | None = None,
+        max_concurrency: int = 2,
+        engine: Any = None,
     ) -> None:
+        if max_concurrency < 1:
+            raise ValueError("max_concurrency must be >= 1")
         self._model_dir = Path(model_dir)
         self._device = device
         self._attn_impl = attn_impl
         self._streaming_mode = streaming_mode
         self._cpu_threads = cpu_threads
-        self._engine: Any = None
+        self._semaphore = asyncio.Semaphore(max_concurrency)
+        self._engine: Any = engine
         self._closed = False
 
     async def start(self) -> None:
@@ -148,10 +153,13 @@ class LocalDiarizer:
     async def diarize(self, pcm: np.ndarray) -> list[SpeakerSpan]:
         if self._closed or self._engine is None:
             raise DiarizerError("LocalDiarizer is not started")
-        try:
-            spans = await asyncio.to_thread(self._engine.diarize_pcm, pcm)
-        except Exception as exc:
-            raise DiarizerError(f"Local speaker diarization failed: {exc}") from exc
+        if len(pcm) == 0:
+            return []
+        async with self._semaphore:
+            try:
+                spans = await asyncio.to_thread(self._engine.diarize_pcm, pcm)
+            except Exception as exc:
+                raise DiarizerError(f"Speaker diarization failed: {exc}") from exc
         return [SpeakerSpan(s.start_sample, s.end_sample, s.speaker, s.confidence) for s in spans]
 
     def open_stream(self) -> LocalDiarizerStream:
