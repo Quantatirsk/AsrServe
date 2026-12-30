@@ -1,7 +1,6 @@
 FROM ghcr.io/astral-sh/uv:0.9.22 AS uv
 
 FROM python:3.12-slim-bookworm AS builder
-ARG TARGETARCH
 ARG PIP_INDEX_URL=https://pypi.org/simple
 ARG PYTORCH_CPU_INDEX_URL=https://download.pytorch.org/whl/cpu
 COPY --from=uv /uv /usr/local/bin/uv
@@ -12,16 +11,10 @@ WORKDIR /app
 COPY pyproject.toml uv.lock /app/
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --no-install-project \
-    && if [ "${TARGETARCH}" = "amd64" ]; then \
-         uv pip install --python /opt/venv/bin/python \
-           --index-url "${PYTORCH_CPU_INDEX_URL}" \
-           --extra-index-url "${PIP_INDEX_URL}" \
-           "torch>=2.5,<3" "safetensors>=0.5,<1"; \
-       else \
-         uv pip install --python /opt/venv/bin/python \
-           --index-url "${PIP_INDEX_URL}" \
-           "torch>=2.5,<3" "safetensors>=0.5,<1"; \
-       fi \
+    && uv pip install --python /opt/venv/bin/python \
+       --index-url "${PYTORCH_CPU_INDEX_URL}" \
+       --extra-index-url "${PIP_INDEX_URL}" \
+       "torch>=2.5,<3" "safetensors>=0.5,<1" \
     && uv pip check --python /opt/venv/bin/python
 
 FROM python:3.12-slim-bookworm
