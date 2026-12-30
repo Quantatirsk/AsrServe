@@ -509,3 +509,35 @@ def test_external_cancellation_propagates() -> None:
             await backend.close()
 
     asyncio.run(scenario())
+
+
+def test_multi_worker_urls_probe_all_and_balance_clips() -> None:
+    seen_hosts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        seen_hosts.append(request.url.host)
+        return httpx.Response(200, json={"text": f"ok:{request.url.host}", "finish_reason": "eos"})
+
+    async def scenario() -> None:
+        backend = VllmBackend(
+            "http://worker-0:8000,http://worker-1:8000",
+            transport=httpx.MockTransport(handler),
+            max_concurrency=16,
+        )
+        try:
+            await backend.start()
+            assert set(seen_hosts) == {"worker-0", "worker-1"}
+            seen_hosts.clear()
+            assert await backend.healthy() is True
+
+            clips = [_make_clip(i) for i in range(1, 7)]
+            hyps = await backend.decode_batch(clips)
+            assert [h.id for h in hyps] == list(range(1, 7))
+            assert seen_hosts.count("worker-0") == 3
+            assert seen_hosts.count("worker-1") == 3
+        finally:
+            await backend.close()
+
+    asyncio.run(scenario())
