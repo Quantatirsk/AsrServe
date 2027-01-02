@@ -375,3 +375,205 @@ def test_multi_worker_vllm_backend_load_balances_across_dual_iluvatar_gpus() -> 
             await backend.close()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("torch") is None, reason="PyTorch not installed in gateway venv"
+)
+def test_iluvatar_varlen_packed_batch_fa_and_ixformer_ops() -> None:
+    """Verify true varlen packing in ixformer FA skips padded frames and matches per-item SDPA."""
+    import torch
+
+    from worker.cohere_torch import default_encoder_attention
+
+    torch.manual_seed(7)
+    valid_lens = [11, 17]
+    max_t = max(valid_lens)
+    q = torch.randn(2, 8, max_t, 160, dtype=torch.bfloat16)
+    k = torch.randn(2, 8, max_t, 160, dtype=torch.bfloat16)
+    v = torch.randn(2, 8, max_t, 160, dtype=torch.bfloat16)
+    scale = 160**-0.5
+
+    captured: dict[str, object] = {}
+
+    def fake_varlen_fa(q3, k3, v3, cu_q, cu_kv, max_q, max_kv, *, softmax_scale, causal):
+        captured["q3_shape"] = tuple(q3.shape)
+        captured["cu_q"] = cu_q.tolist()
+        captured["max_q"] = max_q
+        outs = []
+        for idx in range(len(cu_q) - 1):
+            s, e = int(cu_q[idx]), int(cu_q[idx + 1])
+            qf = q3[s:e].transpose(0, 1).unsqueeze(0)
+            kf = k3[s:e].transpose(0, 1).unsqueeze(0)
+            vf = v3[s:e].transpose(0, 1).unsqueeze(0)
+            out_i = torch.nn.functional.scaled_dot_product_attention(
+                qf, kf, vf, scale=softmax_scale
+            )
+            outs.append(out_i.squeeze(0).transpose(0, 1))
+        return torch.cat(outs, dim=0).contiguous()
+
+    class _CudaView(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:  # type: ignore[override]
+            return True
+
+    swiglu_calls = 0
+
+    def fake_swiglu(gu):
+        nonlocal swiglu_calls
+        swiglu_calls += 1
+        g, u = gu.chunk(2, dim=-1)
+        return torch.nn.functional.silu(g) * u
+
+    ops = IluvatarTorchOps(
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        torch_mod=torch,
+        ixformer_fa_fn=fake_varlen_fa,
+        ixformer_swiglu_fn=fake_swiglu,
+        encoder_head_pad_to=256,
+    )
+    out = ops.encoder_attention(q.as_subclass(_CudaView), k, v, scale, valid_lens=valid_lens)
+    assert captured == {
+        "q3_shape": (28, 8, 256),  # 11 + 17 = 28 valid frames only (no padding!)
+        "cu_q": [0, 11, 28],
+        "max_q": 17,
+    }
+    assert out.shape == (2, 8, max_t, 160)
+    for b, length in enumerate(valid_lens):
+        ref = default_encoder_attention(
+            q[b : b + 1, :, :length],
+            k[b : b + 1, :, :length],
+            v[b : b + 1, :, :length],
+            scale,
+            pad_head_to=None,
+        )
+        assert torch.allclose(out[b : b + 1, :, :length].float(), ref.float(), atol=1e-2, rtol=1e-2)
+
+    gu = torch.randn(2, 16, dtype=torch.bfloat16).as_subclass(_CudaView)
+    _ = ops.swiglu(gu)
+    assert swiglu_calls == 1
+    assert ops.diagnostics()["ixformer_swiglu"] is True
+    assert ops.diagnostics()["ixformer_fa"] is True
+
+
+def test_worker_cpu_mel_offloading_and_length_clustered_batching() -> None:
+    """Verify MicroBatchRunner offloads Mel extraction and clusters similar clip durations."""
+    import threading
+
+    pre_threads: list[int] = []
+    accel_threads: list[int] = []
+
+    class PreExtractingEngine:
+        def warmup(self) -> None:
+            pass
+
+        def device_info(self) -> dict[str, object]:
+            return {"device": "cuda:0", "corex_arch": TARGET_COREX_ARCH}
+
+        def extract_mel_cpu(self, pcm: np.ndarray) -> tuple[int]:
+            pre_threads.append(threading.get_ident())
+            return (len(pcm),)
+
+        def transcribe_batch_mels(self, clips: list[Clip], mels: list[tuple[int]]) -> list[Hypothesis]:
+            accel_threads.append(threading.get_ident())
+            assert [m[0] for m in mels] == [len(c.pcm) for c in clips]
+            return [Hypothesis(c.id, f"mel:{m[0]}", "eos") for c, m in zip(clips, mels, strict=True)]
+
+        def transcribe_batch(self, clips: list[Clip]) -> list[Hypothesis]:
+            raise AssertionError("Should use transcribe_batch_mels when pre-extracted")
+
+    app = create_worker_app(
+        WorkerSettings(
+            accelerator="iluvatar",
+            max_batch_size=2,
+            batch_window_ms=0.0,
+            preprocess_workers=2,
+        ),
+        engine_factory=PreExtractingEngine,
+    )
+    with TestClient(app) as client:
+        resp = client.post(
+            "/v1/audio/transcriptions",
+            data={"model": "cohere", "language": "zh"},
+            files={"file": ("clip.wav", _pcm16_wav_bytes(3200), "audio/wav")},
+        )
+        assert resp.status_code == 200
+        assert resp.json() == {"text": "mel:3200", "finish_reason": "eos"}
+        assert pre_threads and accel_threads
+        assert pre_threads[0] != accel_threads[0]
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("torch") is None, reason="PyTorch not installed in gateway venv"
+)
+def test_iluvatar_varlen_fa_error_falls_back_to_sdpa() -> None:
+    import torch
+
+    from worker.cohere_torch import default_encoder_attention
+
+    def broken_fa(*_args, **_kwargs):
+        raise RuntimeError("unsupported varlen cu_seqlens")
+
+    ops = IluvatarTorchOps(
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        torch_mod=torch,
+        ixformer_fa_fn=broken_fa,
+        encoder_head_pad_to=None,
+    )
+    torch.manual_seed(0)
+
+    class _CudaMaskTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    q = torch.randn(2, 4, 8, 16)
+    k = torch.randn(2, 4, 8, 16)
+    v = torch.randn(2, 4, 8, 16)
+    q_c = q.as_subclass(_CudaMaskTensor)
+    out = ops.encoder_attention(q_c, k, v, 0.25, valid_lens=[8, 5])
+    ref = default_encoder_attention(q, k, v, 0.25)
+    assert ops.ixformer_fa_fn is None
+    assert torch.allclose(out, ref, atol=1e-5, rtol=1e-5)
+
+
+def test_iluvatar_worker_rejects_full_queue_before_mel_preprocess() -> None:
+    extract_calls = 0
+
+    class CountingEngine(FakeIluvatarEngine):
+        def extract_mel_cpu(self, pcm: np.ndarray) -> int:
+            nonlocal extract_calls
+            extract_calls += 1
+            return len(pcm)
+
+        def transcribe_batch_mels(self, clips, mels):
+            return self.transcribe_batch(clips)
+
+    app = create_worker_app(
+        WorkerSettings(accelerator="iluvatar", max_batch_size=1, max_queue=1, batch_window_ms=0.0),
+        engine_factory=CountingEngine,
+    )
+    with TestClient(app) as client:
+        runner = app.state.runner
+        loop = asyncio.new_event_loop()
+        try:
+            from worker.server import _PendingClip
+
+            runner._queue.append(
+                _PendingClip(
+                    Clip(99, 0, 1600, np.zeros(1600, dtype=np.float32), "zh"),
+                    loop.create_future(),
+                )
+            )
+            resp = client.post(
+                "/v1/audio/transcriptions",
+                data={"model": "cohere", "language": "zh"},
+                files={"file": ("clip.wav", _pcm16_wav_bytes(1600), "audio/wav")},
+            )
+            assert resp.status_code == 429
+            assert extract_calls == 0
+        finally:
+            runner._queue.clear()
+            loop.close()
