@@ -541,3 +541,25 @@ def test_multi_worker_urls_probe_all_and_balance_clips() -> None:
             await backend.close()
 
     asyncio.run(scenario())
+
+
+def test_large_clip_wav_encoding_offloaded_and_valid() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        parts = _parse_multipart(request)
+        channels, sampwidth, framerate, samples = _read_wav(parts["file"][2])
+        assert (channels, sampwidth, framerate) == (1, 2, RATE)
+        assert len(samples) == RATE * 5
+        return httpx.Response(200, json={"text": "five-seconds", "finish_reason": "eos"})
+
+    async def scenario() -> None:
+        backend = VllmBackend(
+            "http://cohere-vllm:8000",
+            transport=httpx.MockTransport(handler),
+        )
+        try:
+            res = await backend.decode_batch([_make_clip(7, num_samples=RATE * 5)])
+            assert res == [Hypothesis(id=7, text="five-seconds", finish_reason="eos")]
+        finally:
+            await backend.close()
+
+    asyncio.run(scenario())

@@ -11,7 +11,10 @@ services:
       VLLM_USE_V2_MODEL_RUNNER: "1"
       VLLM_NO_USAGE_STATS: "1"
       VLLM_API_KEY: "${VLLM_API_KEY:-}"
-      VLLM_MAX_AUDIO_PREPROCESS_WORKERS: "${VLLM_MAX_AUDIO_PREPROCESS_WORKERS:-3}"
+      VLLM_MAX_AUDIO_PREPROCESS_WORKERS: "${VLLM_MAX_AUDIO_PREPROCESS_WORKERS:-12}"
+      PYTHONPATH: /opt/cohere_opt
+      COHERE_VLLM_FUSE_CONV: "${COHERE_VLLM_FUSE_CONV:-1}"
+      COHERE_VLLM_FP8_ENCODER: "${COHERE_VLLM_FP8_ENCODER:-0}"
       HF_HOME: /root/.cache/huggingface
       HF_HUB_DISABLE_PROGRESS_BARS: "1"
       HF_HUB_OFFLINE: "${HF_HUB_OFFLINE:-0}"
@@ -28,11 +31,18 @@ services:
       - --port
       - "8000"
       - --max-num-seqs
-      - "${VLLM_MAX_NUM_SEQS:-32}"
+      - "${VLLM_MAX_NUM_SEQS:-128}"
+      - --max-num-batched-tokens
+      - "${VLLM_MAX_NUM_BATCHED_TOKENS:-16384}"
+      - --encoder-cache-size
+      - "${VLLM_ENCODER_CACHE_SIZE:-32768}"
       - --gpu-memory-utilization
       - "${VLLM_GPU_MEMORY_UTILIZATION:-0.80}"
+      - --disable-uvicorn-access-log
+      - --no-enable-log-requests
     volumes:
       - cohere_vllm_cache:/root/.cache/huggingface
+      - ./deploy/vllm_opt:/opt/cohere_opt:ro
     deploy:
       resources:
         reservations:
@@ -44,6 +54,7 @@ services:
       test:
         - CMD
         - python3
+        - -I
         - -c
         - >-
           import urllib.request;
@@ -74,7 +85,7 @@ services:
       ASR_BACKEND: vllm
       VLLM_URL: "${VLLM_URL:-http://cohere-vllm:8000}"
       VLLM_API_KEY: "${VLLM_API_KEY:-}"
-      VLLM_MAX_CONCURRENCY: "${VLLM_MAX_CONCURRENCY:-16}"
+      VLLM_MAX_CONCURRENCY: "${VLLM_MAX_CONCURRENCY:-64}"
       DIARIZER_MODEL_DIR: "${DIARIZER_MODEL_DIR-/app/models/nemotron-3-diarization}"
       DIARIZER_DEVICE: "${DIARIZER_DEVICE:-cpu}"
       DIARIZER_ATTN_IMPL: "${DIARIZER_ATTN_IMPL:-sdpa}"
@@ -83,10 +94,11 @@ services:
       DIARIZER_MAX_CONCURRENCY: "${DIARIZER_MAX_CONCURRENCY:-2}"
       OMP_NUM_THREADS: "${DIARIZER_CPU_THREADS:-4}"
       OPENBLAS_NUM_THREADS: "${DIARIZER_CPU_THREADS:-4}"
-      ASR_SCHEDULER_WORKERS: "${ASR_SCHEDULER_WORKERS:-8}"
-      ASR_SCHEDULER_CAPACITY: "${ASR_SCHEDULER_CAPACITY:-64}"
-      ASR_MAX_FILE_SLOTS: "${ASR_MAX_FILE_SLOTS:-8}"
+      ASR_SCHEDULER_WORKERS: "${ASR_SCHEDULER_WORKERS:-64}"
+      ASR_SCHEDULER_CAPACITY: "${ASR_SCHEDULER_CAPACITY:-256}"
+      ASR_MAX_FILE_SLOTS: "${ASR_MAX_FILE_SLOTS:-16}"
       ASR_MAX_STREAM_SLOTS: "${ASR_MAX_STREAM_SLOTS:-8}"
+      ASR_FILE_CLIP_CONCURRENCY: "${ASR_FILE_CLIP_CONCURRENCY:-32}"
       HOST: 0.0.0.0
       PORT: "18003"
       API_KEY: "${API_KEY:-}"

@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import io
 import json
-import wave
+import struct
 from typing import Literal
 from urllib.parse import urlparse
 
@@ -44,18 +43,32 @@ def _normalize_base_urls(base_url: str) -> tuple[str, ...]:
     return tuple(_normalize_base_url(part) for part in parts)
 
 
+_WAV_ENCODE_THREAD_THRESHOLD = RATE * 4  # offload >=4s clips off the event loop
+
+
 def _encode_wav_pcm16(pcm: np.ndarray) -> bytes:
     if not np.all(np.isfinite(pcm)):
         raise BackendError("Clip PCM contains non-finite samples")
     clipped = np.clip(pcm, -1.0, 1.0)
     pcm16 = np.rint(clipped * 32767.0).astype("<i2")
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(RATE)
-        wf.writeframes(pcm16.tobytes())
-    return buf.getvalue()
+    raw = pcm16.tobytes()
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + len(raw),
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,
+        1,
+        RATE,
+        RATE * 2,
+        2,
+        16,
+        b"data",
+        len(raw),
+    )
+    return header + raw
 
 
 def _parse_finish_reason(value: object) -> Literal["eos", "length", "unknown"]:
@@ -135,11 +148,11 @@ class VllmBackend:
             headers["Authorization"] = f"Bearer {self._api_key}"
 
         per_client_conn = max(
-            (max_concurrency + len(self._base_urls) - 1) // len(self._base_urls) + 4, 16
+            (max_concurrency + len(self._base_urls) - 1) // len(self._base_urls) + 8, 16
         )
         limits = httpx.Limits(
             max_connections=per_client_conn,
-            max_keepalive_connections=max(per_client_conn - 2, 8),
+            max_keepalive_connections=max(per_client_conn - 4, 16),
         )
         self._clients = [
             httpx.AsyncClient(
@@ -266,7 +279,10 @@ class VllmBackend:
         client_index: int | None = None,
     ) -> Hypothesis:
         self._ensure_open()
-        wav_bytes = _encode_wav_pcm16(clip.pcm)
+        if len(clip.pcm) >= _WAV_ENCODE_THREAD_THRESHOLD:
+            wav_bytes = await asyncio.to_thread(_encode_wav_pcm16, clip.pcm)
+        else:
+            wav_bytes = _encode_wav_pcm16(clip.pcm)
         data: dict[str, str] = {
             "model": VLLM_MODEL,
             "response_format": "json",

@@ -162,14 +162,26 @@ async def _process(
         raise HTTPException(400, str(exc)) from exc
 
     short = fmt in ("srt", "vtt")
+    file_clip_concurrency = request.app.state.settings.file_clip_concurrency
     speaker_spans = None
     if diarize:
         assert diarizer is not None
         segments, speaker_spans = await transcribe_with_diarization(
-            request.app.state.scheduler, diarizer, pcm, language, short=short
+            request.app.state.scheduler,
+            diarizer,
+            pcm,
+            language,
+            short=short,
+            max_concurrency=file_clip_concurrency,
         )
     else:
-        segments = await transcribe(request.app.state.scheduler, pcm, language, short=short)
+        segments = await transcribe(
+            request.app.state.scheduler,
+            pcm,
+            language,
+            short=short,
+            max_concurrency=file_clip_concurrency,
+        )
 
     if short:
         return PlainTextResponse(

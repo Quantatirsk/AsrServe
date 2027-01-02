@@ -46,6 +46,7 @@ class Settings:
     scheduler_capacity: int = 32
     file_slots: int = 4
     stream_slots: int = 4
+    file_clip_concurrency: int = 32
     host: str = "127.0.0.1"
     port: int = 18003
 
@@ -68,6 +69,8 @@ class Settings:
             raise ValueError("ASR_SCHEDULER_CAPACITY must be >= 1")
         if self.file_slots < 1 or self.stream_slots < 1:
             raise ValueError("ASR_MAX_FILE_SLOTS and ASR_MAX_STREAM_SLOTS must be >= 1")
+        if self.file_clip_concurrency < 1:
+            raise ValueError("ASR_FILE_CLIP_CONCURRENCY must be >= 1")
 
     @classmethod
     def from_env(cls):
@@ -91,6 +94,7 @@ class Settings:
             scheduler_capacity=int(os.getenv("ASR_SCHEDULER_CAPACITY", str(32 * n_urls))),
             file_slots=int(os.getenv("ASR_MAX_FILE_SLOTS", str(4 * n_urls))),
             stream_slots=int(os.getenv("ASR_MAX_STREAM_SLOTS", str(4 * n_urls))),
+            file_clip_concurrency=int(os.getenv("ASR_FILE_CLIP_CONCURRENCY", "32")),
             host=os.getenv("HOST", "127.0.0.1"),
             port=int(os.getenv("PORT", "18003")),
         )
