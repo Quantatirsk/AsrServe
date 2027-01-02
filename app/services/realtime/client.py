@@ -2,12 +2,14 @@
 
 import asyncio
 import json
+import threading
 from contextlib import asynccontextmanager
-from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 import numpy as np
+import requests
+from requests.adapters import HTTPAdapter
 import websockets
 from websockets.exceptions import ConnectionClosed
 
@@ -20,7 +22,43 @@ from .protocol import (
     PROTOCOL_VERSION,
     SAMPLE_RATE,
     StreamError,
+    get_offline_concurrency,
 )
+
+_SESSION_LOCK = threading.Lock()
+_HTTP_SESSION: requests.Session | None = None
+_HTTP_SESSION_POOL_SIZE = 0
+_OFFLINE_SEMAPHORE: threading.BoundedSemaphore | None = None
+_OFFLINE_SEMAPHORE_LIMIT = 0
+
+
+def _get_offline_semaphore() -> threading.BoundedSemaphore:
+    global _OFFLINE_SEMAPHORE, _OFFLINE_SEMAPHORE_LIMIT
+    limit = get_offline_concurrency()
+    with _SESSION_LOCK:
+        if _OFFLINE_SEMAPHORE is None or _OFFLINE_SEMAPHORE_LIMIT != limit:
+            _OFFLINE_SEMAPHORE = threading.BoundedSemaphore(limit)
+            _OFFLINE_SEMAPHORE_LIMIT = limit
+        return _OFFLINE_SEMAPHORE
+
+
+def _get_http_session() -> requests.Session:
+    global _HTTP_SESSION, _HTTP_SESSION_POOL_SIZE
+    desired = max(32, get_offline_concurrency() * 2)
+    with _SESSION_LOCK:
+        if _HTTP_SESSION is None or _HTTP_SESSION_POOL_SIZE < desired:
+            session = requests.Session()
+            session.trust_env = False
+            adapter = HTTPAdapter(
+                pool_connections=desired,
+                pool_maxsize=desired,
+                max_retries=0,
+            )
+            session.mount("http://", adapter)
+            session.mount("https://", adapter)
+            _HTTP_SESSION = session
+            _HTTP_SESSION_POOL_SIZE = desired
+        return _HTTP_SESSION
 
 
 def endpoint(path, *, websocket=False):
@@ -95,17 +133,30 @@ def transcribe_segment(audio: np.ndarray, context: str = "") -> str:
         raise ValueError(
             f"Transcription context exceeds {MAX_CONTEXT_CHARACTERS} characters"
         )
-    request = Request(
-        endpoint("/v1/transcribe") + "?" + urlencode({"context": context}),
-        data=audio.astype("<f4").tobytes(),
-        headers={**internal_headers(), "Content-Type": "application/octet-stream"},
-        method="POST",
-    )
+    url = endpoint("/v1/transcribe") + "?" + urlencode({"context": context})
+    body = np.ascontiguousarray(audio, dtype="<f4").tobytes()
+    headers = {**internal_headers(), "Content-Type": "application/octet-stream"}
     try:
-        with urlopen(request, timeout=180) as response:
-            payload = response.read(1024 * 1024 + 1)
-        if len(payload) > 1024 * 1024:
-            raise ValueError("Offline response exceeds response limit")
+        with _get_offline_semaphore():
+            with _get_http_session().post(
+                url,
+                data=body,
+                headers=headers,
+                timeout=180,
+                stream=True,
+            ) as response:
+                if response.status_code >= 400:
+                    raise StreamError(
+                        "upstream_error",
+                        "Shared R2T2 transcription request failed",
+                        response.status_code,
+                    )
+                chunks = bytearray()
+                for chunk in response.iter_content(chunk_size=65536):
+                    chunks.extend(chunk)
+                    if len(chunks) > 1024 * 1024:
+                        raise ValueError("Offline response exceeds response limit")
+                payload = bytes(chunks)
         result = json.loads(payload)
         if (
             not isinstance(result, dict)
@@ -114,11 +165,8 @@ def transcribe_segment(audio: np.ndarray, context: str = "") -> str:
         ):
             raise ValueError("Invalid offline response")
         return result["text"]
-    except HTTPError as error:
-        error.close()
-        raise StreamError(
-            "upstream_error", "Shared R2T2 transcription request failed", error.code
-        ) from error
+    except StreamError:
+        raise
     except Exception as error:
         raise StreamError(
             "upstream_error", "Shared R2T2 transcription failed", 502

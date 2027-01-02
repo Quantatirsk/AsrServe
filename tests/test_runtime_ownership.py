@@ -55,7 +55,7 @@ class RuntimeOwnershipTests(unittest.IsolatedAsyncioTestCase):
                     second_entered.set()
                 return ASRFullResult(text=audio_path, segments=[], duration=1.0)
 
-        router = RuntimeRouter()
+        router = RuntimeRouter(max_concurrency=1)
         with (
             patch.object(router, "resolve_model_id", return_value="confucius4-r2t2"),
             patch.object(
@@ -92,7 +92,7 @@ class RuntimeOwnershipTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(second.result().text, "second")
 
     async def test_failed_model_is_not_reported_loaded(self) -> None:
-        router = RuntimeRouter()
+        router = RuntimeRouter(max_concurrency=1)
         with (
             patch.object(router, "resolve_model_id", return_value="confucius4-r2t2"),
             patch.object(
@@ -109,10 +109,14 @@ class RuntimeOwnershipTests(unittest.IsolatedAsyncioTestCase):
         entered = asyncio.Event()
         release = threading.Event()
         loop = asyncio.get_running_loop()
+        from app.services.asr.rust_backend import RustForcedAligner
+
         engine = R2T2Engine.__new__(R2T2Engine)
-        engine.device = "cuda:0"
+        engine.device = "cpu"
         engine.model_id = "confucius4-r2t2"
-        engine.aligner = SimpleNamespace(align_transcript=Mock(return_value=[]))
+        aligner = RustForcedAligner.__new__(RustForcedAligner)
+        aligner.align_transcript = Mock(return_value=[])
+        engine.aligner = aligner
 
         def split(audio_path: str, output_dir: str, **_: object) -> list[AudioSegment]:
             chunk = Path(output_dir) / "chunk.wav"
@@ -126,7 +130,7 @@ class RuntimeOwnershipTests(unittest.IsolatedAsyncioTestCase):
             return "Finished."
 
         empty = DiarizationResult([], np.zeros((100, 8)), 0.01, 1, (None,) * 8)
-        router = RuntimeRouter()
+        router = RuntimeRouter(max_concurrency=1)
         with (
             tempfile.TemporaryDirectory() as directory,
             patch.object(settings, "TEMP_DIR", directory),

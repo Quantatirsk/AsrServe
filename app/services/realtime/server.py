@@ -21,13 +21,13 @@ from .protocol import (
     MAX_SECONDS,
     MODEL_ID,
     MODEL_REVISION,
-    OFFLINE_CONCURRENCY,
     OFFLINE_MAX_BYTES,
     PROTOCOL_VERSION,
     SAMPLE_RATE,
     AudioQueue,
     StreamConfig,
     StreamError,
+    get_offline_concurrency,
     supervise,
     validate_pcm,
 )
@@ -136,7 +136,7 @@ def create_app(model_factory=Model, *, max_sessions=None):
     ):
         if not authorized(request.headers):
             return JSONResponse({"error": "Unauthorized"}, status_code=401)
-        if not app.state.ready or app.state.offline_active >= OFFLINE_CONCURRENCY:
+        if not app.state.ready or app.state.offline_active >= get_offline_concurrency():
             return JSONResponse(
                 {"error": "Offline inference capacity is exhausted"}, status_code=503
             )

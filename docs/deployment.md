@@ -50,6 +50,14 @@ IMAGE=quantatrisk/asrserve:cpu ./scripts/prepare-models.sh   # 用 :cpu 镜像
 | `R2T2_CHUNK_SECONDS` | `0.64` | GPU 和 CPU 实时解码间隔（秒），允许范围 0.08–2 |
 | `R2T2_CPU_THREADS` | `8` | Rust CPU 线程 |
 | `OPENBLAS_NUM_THREADS` | GPU `4`、CPU `8` | 矩阵运算线程 |
+| `SEGMENTATION_MODE` | `auto` | `auto`（能量停顿 DP 分段；关闭说话人分离时跳过 Nemotron，开启时与 ASR 并行）或 `nemotron`（旧串行分段） |
+| `TARGET_SEGMENT_SEC` | `25` | `auto` 分段目标时长（秒，不超过 `MAX_SEGMENT_SEC`） |
+| `R2T2_OFFLINE_CONCURRENCY` | GPU `32`、CPU `1` | 离线片段并发数（驱动 vLLM `max_num_seqs` 与引擎准入上限） |
+| `R2T2_MAX_NUM_BATCHED_TOKENS` | `8192` | vLLM 音频 prefill 批处理 token 上限（大显存卡可调至 `16384`） |
+| `R2T2_ENABLE_PREFIX_CACHING` | `1` | 是否开启 vLLM 前缀缓存（共享系统提示词与热词） |
+| `MAX_OFFLINE_CONCURRENCY` | GPU `4`、CPU `1` | 并发离线文件请求数 |
+| `FORCED_ALIGNER_MAX_NUM_SEQS` | `8` | GPU 强制对齐模型批大小 |
+| `SPEAKER_DIARIZATION_DEVICE` | 跟随 `DEVICE` | Nemotron 说话人分离设备（显存紧张时可设为 `cpu`） |
 
 显存比例均相对于整张显卡，需另给 Nemotron FP32 和运行时留空间。CPU 线程数按目标机器调节。
 

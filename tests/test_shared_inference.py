@@ -11,11 +11,11 @@ from fastapi.testclient import TestClient
 from app.core.config import settings
 from app.services.realtime.engine import Model
 from app.services.realtime.protocol import (
-    OFFLINE_CONCURRENCY,
     OFFLINE_TAIL_SAMPLES,
     SAMPLE_RATE,
     StreamConfig,
     StreamError,
+    get_offline_concurrency,
 )
 from app.services.realtime.server import create_app, offline_result
 from test_realtime import FakeModel
@@ -72,14 +72,14 @@ class SharedServerTest(unittest.TestCase):
                     )
                     self.assertIn(response.status_code, (400, 413))
                     self.assertFalse(app.state.offline_active)
-            app.state.offline_active = OFFLINE_CONCURRENCY
+            app.state.offline_active = get_offline_concurrency()
             self.assertEqual(
                 client.post(
                     "/v1/transcribe", content=b"0000", headers=headers
                 ).status_code,
                 503,
             )
-            app.state.offline_active = OFFLINE_CONCURRENCY - 1
+            app.state.offline_active = get_offline_concurrency() - 1
             self.assertEqual(
                 client.post(
                     "/v1/transcribe", content=b"0000", headers=headers
@@ -108,7 +108,8 @@ class SharedServerTest(unittest.TestCase):
             model = Model(4)
         llm.from_engine_args.assert_called_once()
         options = llm.from_engine_args.call_args.args[0]
-        self.assertEqual(options["max_num_seqs"], 4 + OFFLINE_CONCURRENCY)
+        self.assertEqual(options["max_num_seqs"], 4 + get_offline_concurrency())
+        self.assertEqual(options["max_num_batched_tokens"], 8192)
         self.assertEqual(options["scheduling_policy"], "priority")
         self.assertEqual(options["max_model_len"], 16384)
         self.assertEqual(model.chunk_samples, round(0.64 * SAMPLE_RATE))

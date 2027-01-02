@@ -45,7 +45,18 @@ class R2T2GPUConfigTest(unittest.TestCase):
         self.assertEqual(options["runner"], "pooling")
         self.assertEqual(options["gpu_memory_utilization"], 0.045)
         self.assertTrue(options["enforce_eager"])
-        self.assertEqual(options["max_num_seqs"], 1)
+        self.assertEqual(options["max_num_seqs"], 8)
+
+    def test_custom_forced_aligner_batch_size(self) -> None:
+        from app.services.asr.forced_aligner import _max_num_seqs
+
+        with patch.dict(os.environ, {"FORCED_ALIGNER_MAX_NUM_SEQS": "32"}):
+            self.assertEqual(_max_num_seqs(), 32)
+        with (
+            patch.dict(os.environ, {"FORCED_ALIGNER_MAX_NUM_SEQS": "0"}),
+            self.assertRaises(ValueError),
+        ):
+            _max_num_seqs()
 
     def test_default_memory_budget(self) -> None:
         with patch.dict(os.environ, {}, clear=True):

@@ -13,6 +13,7 @@ import torch
 from ..core.config import settings
 from ..core.device import detect_device
 from ..core.exceptions import DefaultServerErrorException
+from .audio import read_audio_fast
 
 if TYPE_CHECKING:
     from transformers import (
@@ -77,7 +78,7 @@ class SpeakerDiarizer:
                 return
             from transformers import AutoModelForAudioFrameClassification, AutoProcessor
 
-            device = detect_device(settings.DEVICE)
+            device = detect_device(settings.SPEAKER_DIARIZATION_DEVICE)
             processor = AutoProcessor.from_pretrained(
                 settings.NEMOTRON_MODEL_PATH, local_files_only=True
             )
@@ -110,12 +111,24 @@ class SpeakerDiarizer:
             self.warmup()
         return self._model, self._processor
 
-    def diarize(self, audio_path: str) -> DiarizationResult:
+    def _load_audio(self, audio_path: str) -> tuple[np.ndarray, int]:
+        fast = read_audio_fast(audio_path, self.SAMPLE_RATE)
+        if fast is not None:
+            return fast, self.SAMPLE_RATE
+        audio, sample_rate = librosa.load(audio_path, sr=self.SAMPLE_RATE)
+        return np.ascontiguousarray(audio, dtype=np.float32), int(sample_rate)
+
+    def diarize(
+        self, audio_path: str, *, audio: np.ndarray | None = None
+    ) -> DiarizationResult:
         try:
             with self._lock:
                 if self._closed:
                     raise RuntimeError("Speaker diarizer is closed")
-                audio, sample_rate = librosa.load(audio_path, sr=self.SAMPLE_RATE)
+                if audio is not None:
+                    sample_rate = self.SAMPLE_RATE
+                else:
+                    audio, sample_rate = self._load_audio(audio_path)
                 if audio.ndim != 1 or not np.isfinite(audio).all():
                     raise ValueError("Diarization requires finite mono audio")
                 duration = len(audio) / sample_rate

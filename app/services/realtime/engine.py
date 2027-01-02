@@ -20,10 +20,10 @@ from .protocol import (
     CHUNK_SAMPLES,
     MODEL_REPOSITORY,
     MODEL_REVISION,
-    OFFLINE_CONCURRENCY,
     SAMPLE_RATE,
     StreamConfig,
     OFFLINE_TAIL_SAMPLES,
+    get_offline_concurrency,
 )
 
 WINDOW_SAMPLES = 16 * SAMPLE_RATE
@@ -140,6 +140,18 @@ class Model:
                 raise ValueError(
                     "R2T2_MAX_MODEL_LEN must exceed the offline output budget"
                 )
+            max_num_batched_tokens = int(
+                os.getenv("R2T2_MAX_NUM_BATCHED_TOKENS", "8192")
+            )
+            if max_num_batched_tokens < 2048:
+                raise ValueError("R2T2_MAX_NUM_BATCHED_TOKENS must be at least 2048")
+            enable_prefix_caching = (
+                os.getenv(
+                    "R2T2_ENABLE_PREFIX_CACHING",
+                    "0" if self.device == "npu:0" else "1",
+                )
+                == "1"
+            )
             self.engine = AsyncLLM.from_engine_args(
                 AsyncEngineArgs(
                     model=path,
@@ -148,12 +160,12 @@ class Model:
                         os.getenv("R2T2_GPU_MEMORY_UTILIZATION", "0.30")
                     ),
                     max_model_len=max_model_len,
-                    max_num_seqs=max_sessions + OFFLINE_CONCURRENCY,
-                    max_num_batched_tokens=2048,
+                    max_num_seqs=max_sessions + get_offline_concurrency(),
+                    max_num_batched_tokens=max_num_batched_tokens,
                     enable_chunked_prefill=True,
                     scheduling_policy="priority",
                     mm_processor_cache_gb=0,
-                    enable_prefix_caching=False,
+                    enable_prefix_caching=enable_prefix_caching,
                     enforce_eager=os.getenv("R2T2_ENFORCE_EAGER", "0") == "1",
                     disable_log_stats=True,
                 )

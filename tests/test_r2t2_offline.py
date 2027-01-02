@@ -7,7 +7,6 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
-from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 import numpy as np
@@ -44,32 +43,52 @@ class SharedOfflineClientTest(unittest.TestCase):
                         with self.assertRaises(StreamError):
                             get_engine_capabilities()
 
+    def _mock_session(self, *, payload: bytes = b"", status_code: int = 200, side_effect=None):
+        response = Mock()
+        response.status_code = status_code
+        response.iter_content.return_value = [payload] if payload else []
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        session = Mock()
+        if side_effect is not None:
+            session.post.side_effect = side_effect
+        else:
+            session.post.return_value = response
+        return session
+
     def test_raw_audio_context_and_internal_auth(self) -> None:
         audio = np.arange(16000, dtype=np.float32) / 16000
+        session = self._mock_session(
+            payload=json.dumps({"text": "Fresh result."}).encode()
+        )
         with (
             patch.object(settings, "R2T2_URL", "http://engine:8001"),
             patch.object(settings, "R2T2_INTERNAL_TOKEN", "private-token"),
             patch(
-                "app.services.realtime.client.urlopen",
-                return_value=io.BytesIO(json.dumps({"text": "Fresh result."}).encode()),
-            ) as send,
+                "app.services.realtime.client._get_http_session",
+                return_value=session,
+            ),
         ):
             self.assertEqual(
                 transcribe_segment(audio, "Names: Ada & Alan"), "Fresh result."
             )
-        request = send.call_args.args[0]
-        self.assertEqual(request.get_method(), "POST")
-        self.assertEqual(urlsplit(request.full_url).path, "/v1/transcribe")
+        session.post.assert_called_once()
+        url = session.post.call_args.args[0]
+        kwargs = session.post.call_args.kwargs
+        self.assertEqual(urlsplit(url).path, "/v1/transcribe")
         self.assertEqual(
-            parse_qs(urlsplit(request.full_url).query),
+            parse_qs(urlsplit(url).query),
             {"context": ["Names: Ada & Alan"]},
         )
-        self.assertEqual(request.get_header("Authorization"), "Bearer private-token")
-        self.assertEqual(request.data, audio.astype("<f4").tobytes())
-        self.assertEqual(send.call_args.kwargs["timeout"], 180)
+        self.assertEqual(kwargs["headers"]["Authorization"], "Bearer private-token")
+        self.assertEqual(kwargs["data"], audio.astype("<f4").tobytes())
+        self.assertEqual(kwargs["timeout"], 180)
 
     def test_bad_audio_and_context_are_rejected_before_network(self) -> None:
-        with patch("app.services.realtime.client.urlopen") as send:
+        session = self._mock_session()
+        with patch(
+            "app.services.realtime.client._get_http_session", return_value=session
+        ):
             for audio in (
                 np.zeros(0),
                 np.zeros((2, 2)),
@@ -80,7 +99,7 @@ class SharedOfflineClientTest(unittest.TestCase):
                     transcribe_segment(audio)
             with self.assertRaises(ValueError):
                 transcribe_segment(np.zeros(16000), "x" * 2049)
-            send.assert_not_called()
+            session.post.assert_not_called()
 
     def test_bad_responses_and_network_errors_do_not_fall_back(self) -> None:
         with patch.object(settings, "R2T2_URL", "http://engine:8001"):
@@ -92,23 +111,34 @@ class SharedOfflineClientTest(unittest.TestCase):
                 b'{"text": "partial", "error": "failed"}',
                 b"x" * (1024 * 1024 + 1),
             ):
+                session = self._mock_session(payload=payload)
                 with (
                     patch(
-                        "app.services.realtime.client.urlopen",
-                        return_value=io.BytesIO(payload),
+                        "app.services.realtime.client._get_http_session",
+                        return_value=session,
                     ),
                     self.assertRaises(StreamError),
                 ):
                     transcribe_segment(np.zeros(16000))
-            for error in (
-                TimeoutError("slow"),
-                HTTPError("engine", 503, "unavailable", {}, None),
+            session_503 = self._mock_session(status_code=503)
+            with (
+                patch(
+                    "app.services.realtime.client._get_http_session",
+                    return_value=session_503,
+                ),
+                self.assertRaises(StreamError) as exc_ctx,
             ):
-                with (
-                    patch("app.services.realtime.client.urlopen", side_effect=error),
-                    self.assertRaises(StreamError),
-                ):
-                    transcribe_segment(np.zeros(16000))
+                transcribe_segment(np.zeros(16000))
+            self.assertEqual(exc_ctx.exception.status, 503)
+            session_err = self._mock_session(side_effect=TimeoutError("slow"))
+            with (
+                patch(
+                    "app.services.realtime.client._get_http_session",
+                    return_value=session_err,
+                ),
+                self.assertRaises(StreamError),
+            ):
+                transcribe_segment(np.zeros(16000))
 
 
 class R2T2OfflineTest(unittest.TestCase):

@@ -38,7 +38,7 @@ class RuntimeRouterTest(unittest.IsolatedAsyncioTestCase):
     async def test_vllm_offline_requests_do_not_overlap(self) -> None:
         engine = _StatefulEngine()
         with patch("app.services.asr.runtime.router.get_model_manager"):
-            router = RuntimeRouter()
+            router = RuntimeRouter(max_concurrency=1)
         router.resolve_model_id = lambda model_id: model_id
         router._get_engine = lambda _model_id: engine
 
@@ -54,6 +54,48 @@ class RuntimeRouterTest(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(engine.max_active, 1)
+        self.assertEqual(
+            [result.text for result in results],
+            [request.audio_path for request in requests],
+        )
+
+    async def test_offline_requests_respect_bounded_concurrency(self) -> None:
+        class _ConcurrentEngine:
+            def __init__(self) -> None:
+                self._lock = threading.Lock()
+                self.active = 0
+                self.max_active = 0
+
+            def transcribe_long_audio(
+                self, *, audio_path: str, **_kwargs: object
+            ) -> ASRFullResult:
+                with self._lock:
+                    self.active += 1
+                    self.max_active = max(self.max_active, self.active)
+                time.sleep(0.03)
+                with self._lock:
+                    self.active -= 1
+                return ASRFullResult(text=audio_path, segments=[], duration=0.0)
+
+        engine = _ConcurrentEngine()
+        with patch("app.services.asr.runtime.router.get_model_manager"):
+            router = RuntimeRouter(max_concurrency=3)
+        router.resolve_model_id = lambda model_id: model_id
+        router._get_engine = lambda _model_id: engine
+
+        requests = [
+            OfflineASRRequest(
+                model_id="confucius4-r2t2",
+                audio_path=f"concurrent-{index}",
+            )
+            for index in range(6)
+        ]
+        results = await asyncio.gather(
+            *(router.run_offline(request) for request in requests)
+        )
+
+        self.assertGreater(engine.max_active, 1)
+        self.assertLessEqual(engine.max_active, 3)
         self.assertEqual(
             [result.text for result in results],
             [request.audio_path for request in requests],
