@@ -6,7 +6,7 @@ from html import escape
 
 import numpy as np
 
-from app.backends.protocol import RATE, BackendError, Clip, Hypothesis
+from app.backends.protocol import RATE, BackendError, Clip
 from app.core.scheduler import Scheduler
 from app.core.segmenter import find_segment_boundaries
 from app.diarization.protocol import Diarizer, SpeakerSpan
@@ -93,19 +93,6 @@ def _bisect(clip: Clip) -> list[Clip]:
     ]
 
 
-async def _decode(scheduler: Scheduler, clips: list[Clip]) -> list[Hypothesis]:
-    if scheduler.workers == 1 or len(clips) <= 1:
-        return await scheduler.decode(clips)
-    # Each HTTP request occupies one scheduler slot. Never submit the entire file.
-    jobs = [asyncio.create_task(scheduler.decode([c])) for c in clips]
-    try:
-        return [batch[0] for batch in await asyncio.gather(*jobs)]
-    finally:
-        for task in jobs:
-            task.cancel()
-        await asyncio.gather(*jobs, return_exceptions=True)
-
-
 async def _batch(
     scheduler: Scheduler,
     clips: list[Clip],
@@ -114,7 +101,7 @@ async def _batch(
 ) -> list[Segment]:
     # Only digital zero is known silence. Never discard a weak voice by RMS.
     audible = [c for c in clips if np.any(c.pcm)]
-    values = {h.id: h for h in await _decode(scheduler, audible)}
+    values = {h.id: h for h in await scheduler.decode(audible)}
     segments: list[Segment] = []
     for clip in clips:
         speaker = speakers.get(clip.id)
@@ -134,20 +121,93 @@ async def _batch(
     return segments
 
 
+async def _decode_clip_with_bisect(
+    scheduler: Scheduler,
+    clip: Clip,
+    speaker: str | None,
+    file_sem: asyncio.Semaphore,
+    shared_sem: asyncio.Semaphore | None,
+    depth: int = 0,
+) -> list[Segment]:
+    if not np.any(clip.pcm):
+        return [Segment(clip.start_sample, clip.end_sample, "", speaker)]
+    async with file_sem:
+        if shared_sem is not None:
+            async with shared_sem:
+                hyp = (await scheduler.decode([clip]))[0]
+        else:
+            hyp = (await scheduler.decode([clip]))[0]
+    if hyp.finish_reason == "length":
+        if depth >= 2 or len(clip.pcm) < RATE:
+            raise BackendError("Repeated token limit; refusing to return a truncated transcript")
+        sub_clips = _bisect(clip)
+        tasks = [
+            asyncio.create_task(
+                _decode_clip_with_bisect(scheduler, sub, speaker, file_sem, shared_sem, depth + 1)
+            )
+            for sub in sub_clips
+        ]
+        try:
+            nested = await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        return [seg for group in nested for seg in group]
+    return [Segment(clip.start_sample, clip.end_sample, hyp.text.strip(), speaker)]
+
+
+async def _run_clips(
+    scheduler: Scheduler,
+    clips: list[Clip],
+    speakers: dict[int, str | None],
+    *,
+    max_concurrency: int | None = None,
+) -> list[Segment]:
+    if not clips:
+        return []
+    if scheduler.workers <= 1:
+        segments: list[Segment] = []
+        for i in range(0, len(clips), 4):
+            batch = clips[i : i + 4]
+            segments.extend(await _batch(scheduler, batch, speakers))
+        return segments
+
+    offline_cap = getattr(scheduler, "offline_workers", max(1, scheduler.workers - 1))
+    limit = min(max_concurrency if max_concurrency is not None else 32, offline_cap, len(clips))
+    file_sem = asyncio.Semaphore(max(1, limit))
+    shared_sem = getattr(scheduler, "offline_semaphore", None)
+    tasks = [
+        asyncio.create_task(
+            _decode_clip_with_bisect(scheduler, clip, speakers.get(clip.id), file_sem, shared_sem)
+        )
+        for clip in clips
+    ]
+    try:
+        nested = await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    return [seg for group in nested for seg in group]
+
+
 async def transcribe(
     scheduler: Scheduler,
     pcm: np.ndarray,
     language: str | None,
     *,
     short: bool,
+    max_concurrency: int | None = None,
 ) -> list[Segment]:
     strategy = dict(max_chunk_s=10, target_chunk_s=6, min_chunk_s=2) if short else {}
     bounds = await asyncio.to_thread(find_segment_boundaries, pcm, **strategy)
-    segments: list[Segment] = []
-    for i in range(0, len(bounds), 4):
-        clips = [Clip(a, a, b, pcm[a:b], language) for a, b in bounds[i : i + 4]]
-        segments.extend(await _batch(scheduler, clips, {}))
-    return segments
+    clips = [Clip(a, a, b, pcm[a:b], language) for a, b in bounds]
+    return await _run_clips(scheduler, clips, {}, max_concurrency=max_concurrency)
 
 
 async def transcribe_with_diarization(
@@ -157,23 +217,21 @@ async def transcribe_with_diarization(
     language: str | None,
     *,
     short: bool,
+    max_concurrency: int | None = None,
 ) -> tuple[list[Segment], list[SpeakerSpan]]:
     """Diarize whole recording, build speaker-bounded cuts, and batch-decode."""
     spans = await diarizer.diarize(pcm)
     cuts = await asyncio.to_thread(build_speaker_cuts, pcm, spans, short=short)
-    segments: list[Segment] = []
-    for i in range(0, len(cuts), 4):
-        batch_cuts = cuts[i : i + 4]
-        clips = [
-            Clip(
-                cut.start_sample,
-                cut.start_sample,
-                cut.end_sample,
-                pcm[cut.start_sample : cut.end_sample],
-                language,
-            )
-            for cut in batch_cuts
-        ]
-        speakers = {cut.start_sample: cut.speaker for cut in batch_cuts}
-        segments.extend(await _batch(scheduler, clips, speakers))
+    clips = [
+        Clip(
+            cut.start_sample,
+            cut.start_sample,
+            cut.end_sample,
+            pcm[cut.start_sample : cut.end_sample],
+            language,
+        )
+        for cut in cuts
+    ]
+    speakers = {cut.start_sample: cut.speaker for cut in cuts}
+    segments = await _run_clips(scheduler, clips, speakers, max_concurrency=max_concurrency)
     return segments, spans

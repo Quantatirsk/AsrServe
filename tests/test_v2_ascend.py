@@ -393,3 +393,241 @@ def test_multi_worker_vllm_backend_load_balances_across_dual_910b_replicas() -> 
             await backend.close()
 
     asyncio.run(scenario())
+
+
+def test_ascend_fused_hooks_and_fallback() -> None:
+    """Verify Ascend npu_rotary_mul, npu_swiglu, npu_prompt/incre FA hooks and safe fallbacks."""
+
+    class _FakeTensor:
+        def __init__(self, shape: tuple[int, ...], val: str = "t") -> None:
+            self.shape = shape
+            self.dtype = "bf16"
+            self.val = val
+
+        def to(self, dtype: str) -> _FakeTensor:
+            return self
+
+        def __invert__(self) -> _FakeTensor:
+            return _FakeTensor(self.shape, f"inverted({self.val})")
+
+        def expand(self, *shape: int) -> _FakeTensor:
+            return _FakeTensor(tuple(shape), self.val)
+
+        def contiguous(self) -> _FakeTensor:
+            return self
+
+        def __getitem__(self, item: object) -> _FakeTensor:
+            return self
+
+    calls: list[tuple[str, object]] = []
+    fake_npu = SimpleNamespace(
+        npu_rms_norm=lambda x, w, epsilon: (calls.append(("rms", epsilon)) or "rms_ok", None),
+        npu_rotary_mul=lambda x, c, s: calls.append(("rope", (c, s))) or "rope_ok",
+        npu_swiglu=lambda g, dim=-1: calls.append(("swiglu", dim)) or "swiglu_ok",
+        npu_prompt_flash_attention=lambda q, k, v, **kw: (
+            calls.append(("pfa", kw)) or _FakeTensor(q.shape, "pfa_ok")
+        ),
+        npu_incre_flash_attention=lambda q, k, v, **kw: (
+            calls.append(("ifa", kw)) or _FakeTensor(q.shape, "ifa_ok")
+        ),
+    )
+    fake_f = SimpleNamespace(
+        pad=lambda t, p: _FakeTensor((*t.shape[:-1], t.shape[-1] + p[-1]), t.val),
+        scaled_dot_product_attention=lambda q, k, v, **kw: _FakeTensor(q.shape, "sdpa_fallback"),
+        silu=lambda x: x,
+    )
+    fake_torch = SimpleNamespace(
+        nn=SimpleNamespace(functional=fake_f),
+        compile=lambda fn, backend, dynamic: ("compiled", backend, dynamic),
+    )
+    ops = AscendTorchOps(
+        device="npu:0",
+        dtype="bf16",
+        torch_mod=fake_torch,
+        torch_npu_mod=fake_npu,
+        encoder_head_pad_to=256,
+        use_npu_rms_norm=True,
+        use_npu_rope=True,
+        use_npu_swiglu=True,
+        use_npu_fa=True,
+        use_decode_compile=True,
+    )
+    diag = ops.diagnostics()
+    assert diag["npu_rope"] is True
+    assert diag["npu_swiglu"] is True
+    assert diag["npu_fa"] is True
+
+    x = _FakeTensor((1, 8, 12, 160), "x")
+    m = _FakeTensor((1, 1, 1, 12), "mask")
+    assert ops.apply_rope(x, _FakeTensor((1, 1, 12, 160)), _FakeTensor((1, 1, 12, 160))) == "rope_ok"
+    assert ops.swiglu(x) == "swiglu_ok"
+    enc_out = ops.encoder_attention(x, x, x, 0.1, attn_mask=m)
+    assert enc_out.val == "pfa_ok"
+    # CANN atten_mask must invert PyTorch bool mask semantics and expand to (B, 1, S_q, S_kv)
+    pfa_kw = dict(calls)["pfa"]
+    assert pfa_kw["atten_mask"].val == "inverted(mask)"
+    assert pfa_kw["atten_mask"].shape == (1, 1, 12, 12)
+    assert pfa_kw["input_layout"] == "BNSD"
+    dec_out = ops.decoder_self_attention(x, x, x, 0.1, attn_mask=m, is_decode=True)
+    assert dec_out.val == "ifa_ok"
+    ifa_kw = dict(calls)["ifa"]
+    assert ifa_kw["atten_mask"].val == "inverted(mask)"
+    assert ifa_kw["atten_mask"].shape == (1, 1, 12, 12)
+    assert ops.compile_decode_step(lambda: None) == ("compiled", "npugraph_ex", False)
+
+
+def test_worker_cpu_mel_offloading_and_length_clustered_batching() -> None:
+    """Verify MicroBatchRunner offloads Mel extraction and clusters similar clip durations."""
+    import threading
+
+    pre_threads: list[int] = []
+    accel_threads: list[int] = []
+    seen_batches: list[list[int]] = []
+
+    class PreExtractingEngine:
+        def warmup(self) -> None:
+            pass
+
+        def device_info(self) -> dict[str, object]:
+            return {"device": "npu:0"}
+
+        def extract_mel_cpu(self, pcm: np.ndarray) -> tuple[int]:
+            pre_threads.append(threading.get_ident())
+            return (len(pcm),)
+
+        def transcribe_batch_mels(self, clips: list[Clip], mels: list[tuple[int]]) -> list[Hypothesis]:
+            accel_threads.append(threading.get_ident())
+            seen_batches.append([len(c.pcm) for c in clips])
+            assert [m[0] for m in mels] == [len(c.pcm) for c in clips]
+            return [Hypothesis(c.id, f"mel:{m[0]}", "eos") for c, m in zip(clips, mels, strict=True)]
+
+        def transcribe_batch(self, clips: list[Clip]) -> list[Hypothesis]:
+            raise AssertionError("Should use transcribe_batch_mels when pre-extracted")
+
+    app = create_worker_app(
+        WorkerSettings(
+            accelerator="ascend",
+            max_batch_size=2,
+            batch_window_ms=0.0,
+            preprocess_workers=2,
+        ),
+        engine_factory=PreExtractingEngine,
+    )
+    with TestClient(app) as client:
+        resp = client.post(
+            "/v1/audio/transcriptions",
+            data={"model": "cohere", "language": "zh"},
+            files={"file": ("clip.wav", _pcm16_wav_bytes(3200), "audio/wav")},
+        )
+        assert resp.status_code == 200
+        assert resp.json() == {"text": "mel:3200", "finish_reason": "eos"}
+        assert pre_threads and accel_threads
+        assert pre_threads[0] != accel_threads[0]
+
+        # Test length-clustered _pop_batch directly with backlogged mixed-duration clips
+        runner = app.state.runner
+        loop = asyncio.new_event_loop()
+        try:
+            from worker.server import _PendingClip
+
+            # Queue order: 1000 (anchor), 9000, 1100, 8800
+            for cid, n in [(1, 1000), (2, 9000), (3, 1100), (4, 8800)]:
+                runner._queue.append(
+                    _PendingClip(
+                        Clip(cid, 0, n, np.zeros(n, dtype=np.float32), "zh"),
+                        loop.create_future(),
+                    )
+                )
+            b1 = runner._pop_batch()
+            b2 = runner._pop_batch()
+            assert [len(x.clip.pcm) for x in b1] == [1000, 1100]
+            assert [len(x.clip.pcm) for x in b2] == [9000, 8800]
+        finally:
+            loop.close()
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("torch") is None, reason="PyTorch not installed in gateway venv"
+)
+def test_ascend_npu_fa_expands_mask_and_isolates_pfa_ifa_failures() -> None:
+    """Verify CANN BNSD masks are expanded to (B, 1, S_q, S_kv) and IFA failure keeps PFA."""
+    import torch
+
+    seen: list[tuple[str, tuple[int, ...]]] = []
+
+    class FakeNpuMod:
+        def npu_prompt_flash_attention(self, q, k, v, *, atten_mask=None, **_kw):
+            seen.append(("pfa", tuple(atten_mask.shape)))
+            return torch.zeros_like(q)
+
+        def npu_incre_flash_attention(self, q, k, v, *, atten_mask=None, **_kw):
+            seen.append(("ifa", tuple(atten_mask.shape)))
+            raise RuntimeError("unsupported IFA shape")
+
+    ops = AscendTorchOps(
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        torch_mod=torch,
+        torch_npu_mod=FakeNpuMod(),
+        encoder_head_pad_to=None,
+        use_npu_fa=True,
+    )
+    q_enc = torch.randn(2, 4, 10, 16)
+    k_enc = torch.randn(2, 4, 10, 16)
+    v_enc = torch.randn(2, 4, 10, 16)
+    enc_mask = torch.ones(2, 1, 1, 10, dtype=torch.bool)
+    ops.encoder_attention(q_enc, k_enc, v_enc, 0.25, attn_mask=enc_mask)
+    assert seen[-1] == ("pfa", (2, 1, 10, 10))
+
+    # IFA receives (1, 1, 1, 16) mask for B=2 -> expanded to (2, 1, 1, 16);
+    # error disables only IFA while leaving PFA enabled.
+    q_dec = torch.randn(2, 4, 1, 16)
+    k_dec = torch.randn(2, 4, 16, 16)
+    v_dec = torch.randn(2, 4, 16, 16)
+    sa_mask = torch.ones(1, 1, 1, 16, dtype=torch.bool)
+    out = ops.decoder_self_attention(q_dec, k_dec, v_dec, 0.25, attn_mask=sa_mask, is_decode=True)
+    assert out.shape == q_dec.shape
+    assert seen[-1] == ("ifa", (2, 1, 1, 16))
+    assert ops.use_npu_ifa is False
+    assert ops.use_npu_pfa is True
+
+
+def test_worker_rejects_full_queue_before_running_mel_preprocess() -> None:
+    extract_calls = 0
+
+    class CountingEngine(FakeAscendEngine):
+        def extract_mel_cpu(self, pcm: np.ndarray) -> int:
+            nonlocal extract_calls
+            extract_calls += 1
+            return len(pcm)
+
+        def transcribe_batch_mels(self, clips, mels):
+            return self.transcribe_batch(clips)
+
+    app = create_worker_app(
+        WorkerSettings(accelerator="ascend", max_batch_size=1, max_queue=1, batch_window_ms=0.0),
+        engine_factory=CountingEngine,
+    )
+    with TestClient(app) as client:
+        runner = app.state.runner
+        loop = asyncio.new_event_loop()
+        try:
+            from worker.server import _PendingClip
+
+            # Fill the 1-slot queue
+            runner._queue.append(
+                _PendingClip(
+                    Clip(99, 0, 1600, np.zeros(1600, dtype=np.float32), "zh"),
+                    loop.create_future(),
+                )
+            )
+            resp = client.post(
+                "/v1/audio/transcriptions",
+                data={"model": "cohere", "language": "zh"},
+                files={"file": ("clip.wav", _pcm16_wav_bytes(1600), "audio/wav")},
+            )
+            assert resp.status_code == 429
+            assert extract_calls == 0
+        finally:
+            runner._queue.clear()
+            loop.close()

@@ -259,3 +259,82 @@ def test_server_dispatch_offline_concurrently():
     ) as conn:
         assert send(conn, raw=wav(31 * RATE)).json() == {"text": "Hello again."}
         assert model.calls[-1].start_sample == 0
+
+
+def test_server_pipelines_more_than_four_clips_and_bisects_without_deadlock():
+    class WideParallel(Model):
+        def __init__(self):
+            super().__init__()
+            self.inflight = 0
+            self.peak_inflight = 0
+            self.five_active = asyncio.Event()
+
+        async def decode_batch(self, clips):
+            assert len(clips) == 1
+            clip = clips[0]
+            self.inflight += 1
+            self.peak_inflight = max(self.peak_inflight, self.inflight)
+            if self.inflight >= 5:
+                self.five_active.set()
+            try:
+                await asyncio.wait_for(self.five_active.wait(), 2)
+                return [Hypothesis(clip.id, f"seg{clip.start_sample}", "eos")]
+            finally:
+                self.inflight -= 1
+
+    model = WideParallel()
+    settings = Settings(
+        backend="vllm",
+        vllm_url="http://vllm:8000",
+        scheduler_workers=8,
+        file_clip_concurrency=6,
+    )
+    with TestClient(create_app(settings, backend=model)) as conn:
+        # 155 s audio -> 6+ segments; verifies >4 clips run in flight concurrently in order.
+        resp = send(conn, {"response_format": "verbose_json"}, raw=wav(155 * RATE))
+        assert resp.status_code == 200
+        segs = resp.json()["segments"]
+        assert len(segs) >= 6
+        assert model.peak_inflight >= 5
+        assert [s["text"] for s in segs] == [f"seg{round(s['start'] * RATE)}" for s in segs]
+
+    # Verify bisect works with file_clip_concurrency=1 (no semaphore deadlock on recursion).
+    bisect_model = Model()
+    bisect_model.limit = 20 * RATE
+    narrow_settings = Settings(
+        backend="vllm",
+        vllm_url="http://vllm:8000",
+        scheduler_workers=4,
+        file_clip_concurrency=1,
+    )
+    with TestClient(create_app(narrow_settings, backend=bisect_model)) as conn:
+        resp = send(conn, {"response_format": "verbose_json"}, raw=wav(50 * RATE))
+        assert resp.status_code == 200
+        assert len(resp.json()["segments"]) >= 3
+
+
+def test_many_concurrent_files_do_not_overflow_scheduler_capacity():
+    """Regression: many concurrent files must share offline slots without BusyError."""
+    from app.core.scheduler import Scheduler
+    from app.core.transcript import transcribe
+
+    class SlowModel(Model):
+        async def decode_batch(self, clips):
+            await asyncio.sleep(0.01)
+            return [Hypothesis(c.id, f"t{c.start_sample}", "eos") for c in clips]
+
+    async def _run():
+        sched = Scheduler(SlowModel(), workers=4, capacity=4)
+        sched.start()
+        try:
+            pcm = np.full(130 * RATE, 0.2, dtype=np.float32)  # ~6 segments per file
+            # 8 concurrent files * 6 segments = 48 clips >> scheduler capacity=4
+            results = await asyncio.gather(
+                *(transcribe(sched, pcm, "en", short=False, max_concurrency=8) for _ in range(8))
+            )
+            assert len(results) == 8
+            assert all(len(segs) >= 5 for segs in results)
+        finally:
+            await sched.close()
+
+    asyncio.run(_run())

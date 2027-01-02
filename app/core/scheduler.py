@@ -24,15 +24,27 @@ class Scheduler:
         self._queues = {key: deque() for key in ("final", "preview", "offline")}
         self._wake = asyncio.Event()
         self._tasks: list[asyncio.Task] = []
+        self._offline_sem: asyncio.Semaphore | None = None
         self.active = 0
 
     def start(self):
         if self.workers < 1 or self._tasks:
             raise RuntimeError("Invalid worker configuration")
+        self._offline_sem = asyncio.Semaphore(self.offline_workers)
         self._tasks = [
             asyncio.create_task(self._worker(reserved=i > 0 and i == self.workers - 1))
             for i in range(self.workers)
         ]
+
+    @property
+    def offline_workers(self) -> int:
+        return self.workers - 1 if self.workers > 1 else 1
+
+    @property
+    def offline_semaphore(self) -> asyncio.Semaphore:
+        if self._offline_sem is None:
+            self._offline_sem = asyncio.Semaphore(self.offline_workers)
+        return self._offline_sem
 
     @property
     def pending(self) -> int:
