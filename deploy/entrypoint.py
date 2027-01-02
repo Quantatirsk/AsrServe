@@ -154,6 +154,7 @@ def services() -> list[Service]:
                 "127.0.0.1",
                 "--port",
                 "8001",
+                "--no-access-log",
                 "--ws-max-size",
                 "65536",
                 "--ws-max-queue",

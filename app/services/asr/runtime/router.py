@@ -37,12 +37,21 @@ class RuntimeEngineLease:
 
 
 class RuntimeRouter:
-    def __init__(self) -> None:
+    def __init__(self, *, max_concurrency: int | None = None) -> None:
+        from app.core.config import settings
+
         self._manager = get_model_manager()
         self._engine: R2T2Engine | None = None
         self._init_lock = threading.Lock()
-        # The synchronous forced aligner cannot overlap calls.
-        self._inference_lock = asyncio.Lock()
+        limit = (
+            max_concurrency
+            if max_concurrency is not None
+            else settings.MAX_OFFLINE_CONCURRENCY
+        )
+        if limit < 1:
+            raise ValueError("max_concurrency must be greater than zero")
+        self._max_concurrency = limit
+        self._inference_semaphore = asyncio.Semaphore(limit)
 
     def resolve_model_id(self, model_id: str | None) -> str:
         return self._manager.get_declared_entry_config(model_id).model_id
@@ -86,13 +95,13 @@ class RuntimeRouter:
 
     async def acquire_engine(self, model_id: str | None = None) -> RuntimeEngineLease:
         resolved = self.resolve_model_id(model_id)
-        await self._inference_lock.acquire()
+        await self._inference_semaphore.acquire()
         try:
             engine = await run_sync(self._get_engine, resolved)
         except BaseException:
-            self._inference_lock.release()
+            self._inference_semaphore.release()
             raise
-        return RuntimeEngineLease(engine, self._inference_lock.release)
+        return RuntimeEngineLease(engine, self._inference_semaphore.release)
 
     async def run_offline(self, request: OfflineASRRequest) -> ASRFullResult:
         async with await self.acquire_engine(request.model_id) as engine:

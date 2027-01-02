@@ -98,18 +98,31 @@ class DiarizedPipelineTest(unittest.TestCase):
         audio_path: str,
         output_dir: str,
         speech_segments: list[tuple[int, int]] | None = None,
+        **_: object,
     ) -> list[AudioSegment]:
         self.assertEqual(audio_path, str(self.source))
-        # Both label modes reuse the same unioned Nemotron activity.
-        self.assertEqual(
-            speech_segments,
-            self.diarizer.diarize.return_value.speech_intervals_ms(),
-        )
+        if settings.SEGMENTATION_MODE == "nemotron":
+            self.assertEqual(
+                speech_segments,
+                self.diarizer.diarize.return_value.speech_intervals_ms(),
+            )
+        else:
+            self.assertIsNone(speech_segments)
         chunks = []
         for index, (start, end) in enumerate(((10000, 13000), (13000, 14000))):
-            path = Path(output_dir) / f"chunk-{index}.wav"
-            path.touch()
-            chunks.append(AudioSegment(start, end, temp_file=str(path)))
+            if output_dir is not None:
+                path = Path(output_dir) / f"chunk-{index}.wav"
+                path.touch()
+                chunks.append(AudioSegment(start, end, temp_file=str(path)))
+            else:
+                chunks.append(
+                    AudioSegment(
+                        start,
+                        end,
+                        audio_data=np.zeros(16000, dtype=np.float32),
+                        temp_file=None,
+                    )
+                )
         return chunks
 
     def transcribe(self, **kwargs: object) -> ASRFullResult:
@@ -217,11 +230,11 @@ class DiarizedPipelineTest(unittest.TestCase):
         self.assertEqual(result.speaker_segments, self.spans)
         self.assert_cleaned()
 
-    def test_disabled_labels_still_detect_activity_without_alignment(self) -> None:
+    def test_disabled_labels_skips_nemotron_in_auto_mode_without_alignment(self) -> None:
         result = self.transcribe(
             enable_speaker_diarization=False, word_timestamps=False
         )
-        self.diarizer.diarize.assert_called_once_with(str(self.source))
+        self.diarizer.diarize.assert_not_called()
         self.engine.aligner.align_transcript.assert_not_called()
         self.assertEqual(len(result.segments), 2)
         self.assertTrue(
@@ -233,9 +246,20 @@ class DiarizedPipelineTest(unittest.TestCase):
         self.assertIsNone(result.speaker_segments)
         self.assert_cleaned()
 
+    def test_disabled_labels_still_detect_activity_in_nemotron_mode(self) -> None:
+        with patch.object(settings, "SEGMENTATION_MODE", "nemotron"):
+            result = self.transcribe(
+                enable_speaker_diarization=False, word_timestamps=False
+            )
+        self.diarizer.diarize.assert_called_once_with(str(self.source))
+        self.engine.aligner.align_transcript.assert_not_called()
+        self.assertEqual(len(result.segments), 2)
+        self.assertIsNone(result.speaker_segments)
+        self.assert_cleaned()
+
     def test_requested_words_still_work_without_diarization(self) -> None:
         result = self.transcribe(enable_speaker_diarization=False, word_timestamps=True)
-        self.diarizer.diarize.assert_called_once_with(str(self.source))
+        self.diarizer.diarize.assert_not_called()
         self.assertEqual(self.engine.aligner.align_transcript.call_count, 2)
         self.assertEqual(result.segments[0].word_tokens[1].start_time, 1)
         self.assertEqual(result.segments[0].start_time, 10)
@@ -303,16 +327,23 @@ class DiarizedPipelineTest(unittest.TestCase):
         self.engine.aligner.align_transcript.assert_not_called()
         self.assert_cleaned()
 
-    def test_diarization_failure_does_not_start_asr_or_leave_owned_directory(
+    def test_diarization_failure_cleans_owned_directory(
         self,
     ) -> None:
         self.diarizer.diarize.side_effect = RuntimeError("Diarization failed")
-        for enabled in (True, False):
-            with (
-                self.subTest(labels=enabled),
-                self.assertRaisesRegex(RuntimeError, "Diarization failed"),
-            ):
-                self.transcribe(enable_speaker_diarization=enabled)
+        with self.assertRaisesRegex(RuntimeError, "Diarization failed"):
+            self.transcribe(enable_speaker_diarization=True)
+        self.assert_cleaned()
+
+    def test_nemotron_mode_diarization_failure_stops_before_asr(self) -> None:
+        self.diarizer.diarize.side_effect = RuntimeError("Diarization failed")
+        with patch.object(settings, "SEGMENTATION_MODE", "nemotron"):
+            for enabled in (True, False):
+                with (
+                    self.subTest(labels=enabled),
+                    self.assertRaisesRegex(RuntimeError, "Diarization failed"),
+                ):
+                    self.transcribe(enable_speaker_diarization=enabled)
         self.splitter.assert_not_called()
         self.recognize.assert_not_called()
         self.assert_cleaned()

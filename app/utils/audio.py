@@ -116,6 +116,22 @@ def cleanup_temp_file(file_path: str) -> None:
         pass
 
 
+def read_audio_fast(audio_path: str, target_sr: int = 16000) -> Optional[np.ndarray]:
+    """Read a matching-rate file directly via soundfile; return None to fall back."""
+    if not os.path.isfile(audio_path):
+        return None
+    try:
+        info = sf.info(audio_path)
+        if info.samplerate != target_sr:
+            return None
+        audio_data, _sr = sf.read(audio_path, dtype="float32", always_2d=False)
+        if audio_data.ndim > 1:
+            audio_data = audio_data.mean(axis=1, dtype=np.float32)
+        return np.ascontiguousarray(audio_data, dtype=np.float32)
+    except Exception:
+        return None
+
+
 def load_audio_file(audio_path: str, target_sr: int = 16000) -> Tuple[np.ndarray, int]:
     """加载音频文件并转换为指定采样率
 
@@ -130,9 +146,12 @@ def load_audio_file(audio_path: str, target_sr: int = 16000) -> Tuple[np.ndarray
         AudioProcessingException: 加载失败
     """
     try:
+        fast = read_audio_fast(audio_path, target_sr)
+        if fast is not None:
+            return fast, target_sr
         # 使用librosa加载音频
         audio_data, sr = librosa.load(audio_path, sr=target_sr)
-        return audio_data, int(sr)
+        return np.ascontiguousarray(audio_data, dtype=np.float32), int(sr)
     except Exception as e:
         raise DefaultServerErrorException(f"加载音频文件失败: {str(e)}")
 
@@ -150,10 +169,14 @@ def get_audio_duration(audio_path: str) -> float:
         AudioProcessingException: 获取时长失败
     """
     try:
-        # Load audio and get duration
-        y, sr = librosa.load(audio_path, sr=None)
-        duration = librosa.get_duration(y=y, sr=sr)
-        return duration
+        if os.path.isfile(audio_path):
+            try:
+                info = sf.info(audio_path)
+                if info.samplerate > 0:
+                    return float(info.duration)
+            except Exception:
+                pass
+        return float(librosa.get_duration(path=audio_path))
     except Exception as e:
         raise DefaultServerErrorException(f"获取音频时长失败: {str(e)}")
 

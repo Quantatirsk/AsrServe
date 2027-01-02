@@ -20,9 +20,14 @@ OFFLINE_TAIL_SAMPLES = 4 * CHUNK_SAMPLES
 OFFLINE_MAX_SAMPLES = OFFLINE_MAX_SECONDS * SAMPLE_RATE
 OFFLINE_MAX_BYTES = OFFLINE_MAX_SAMPLES * 4
 # vLLM batches a file's segments; the Rust CPU engine decodes one call at a time
-# from a small queue, so concurrency there only overflows it.
-OFFLINE_CONCURRENCY = 1 if settings.DEVICE == "cpu" else 8
+# from a small queue, so concurrency there stays at 1.
 PROTOCOL_VERSION = 1
+
+
+def get_offline_concurrency() -> int:
+    if settings.DEVICE == "cpu":
+        return 1
+    return max(1, int(settings.R2T2_OFFLINE_CONCURRENCY))
 
 
 class StreamConfig(BaseModel):

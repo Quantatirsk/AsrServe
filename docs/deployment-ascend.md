@@ -36,13 +36,13 @@ IMAGE=quantatrisk/asrserve:ascend ./scripts/prepare-models.sh
 
 ## 默认参数
 
-NPU 默认值已写在代码与镜像中，无需配置：BF16、eager、16384 上下文、0.85 NPU 内存预算、0.64 秒实时解码间隔。需要调整时在 `.env` 设置 `R2T2_GPU_MEMORY_UTILIZATION`、`R2T2_MAX_MODEL_LEN`（须大于 4096）或 `R2T2_CHUNK_SECONDS`。这些默认值尚未经 910B 容量实测。
+NPU 默认值已写在代码与镜像中，无需配置：BF16、eager、16384 上下文、0.85 NPU 内存预算、0.64 秒实时解码间隔、离线片段并发 `R2T2_OFFLINE_CONCURRENCY=16`、批处理上限 `R2T2_MAX_NUM_BATCHED_TOKENS=8192`、离线文件并发 `MAX_OFFLINE_CONCURRENCY=2`、`SEGMENTATION_MODE=auto`（停顿 DP 分段 + 无临时 WAV 落盘 + 关闭说话人分离时跳过 CPU Nemotron，开启时 CPU Nemotron 与 NPU R2T2 并行执行）。需要调整时可在 `.env` 覆盖对应参数（如 `R2T2_GPU_MEMORY_UTILIZATION`、`R2T2_MAX_MODEL_LEN`、`R2T2_CHUNK_SECONDS`、`R2T2_OFFLINE_CONCURRENCY`、`R2T2_MAX_NUM_BATCHED_TOKENS`、`SEGMENTATION_MODE`）。
 
 ## 时间戳与说话人
 
 910B 固定 `ALIGNMENT_MODE=uniform`，设置 `forced` 会启动报错。均分在每个识别段内进行，没有声学依据，会影响跨说话人边界的归属精度。
 
-- 每次离线请求只运行一次 Nemotron；活动并集用于分段，原始重叠活动用于归属，`speaker_segments` 保留原始活动。
+- 默认 `SEGMENTATION_MODE=auto` 使用无模型能量停顿 DP 分段：`enable_speaker_diarization=false` 时完全跳过 CPU Nemotron，`enable_speaker_diarization=true` 时 CPU Nemotron 与 NPU R2T2 并发执行；如需兼容旧逻辑可设 `SEGMENTATION_MODE=nemotron`。
 - 开启说话人标签时内部仍会估算词区间，即使不公开词时间戳；空活动整段分块识别，模型失败直接报错。
 - OpenAI verbose JSON 返回 `word_timestamp_method="uniform_fallback"`；所有格式通过 `X-Word-Timestamp-Method` 响应头标明方法。
 

@@ -36,6 +36,12 @@ class Settings:
     ALIGNMENT_MODE: str = "forced"
     SPEAKER_DIARIZATION_DEVICE: str = "cpu"
 
+    # 离线调度与分段策略
+    SEGMENTATION_MODE: str = "auto"
+    TARGET_SEGMENT_SEC: float = 25.0
+    MAX_OFFLINE_CONCURRENCY: int = 1 if sys.platform == "darwin" else 4
+    R2T2_OFFLINE_CONCURRENCY: int = 1 if sys.platform == "darwin" else 32
+
     # 路径配置
     BASE_DIR: Path = Path(__file__).parent.parent.parent
     TEMP_DIR: str = "temp"
@@ -90,12 +96,39 @@ class Settings:
             raise ValueError("ALIGNMENT_MODE must be uniform or forced")
         if self.DEVICE == "npu:0" and self.ALIGNMENT_MODE != "uniform":
             raise ValueError("Ascend currently requires ALIGNMENT_MODE=uniform")
-        self.SPEAKER_DIARIZATION_DEVICE = os.getenv("SPEAKER_DIARIZATION_DEVICE", "cpu")
+        default_diar_device = "cpu" if self.DEVICE == "npu:0" else self.DEVICE
+        self.SPEAKER_DIARIZATION_DEVICE = os.getenv(
+            "SPEAKER_DIARIZATION_DEVICE", default_diar_device
+        )
         self.R2T2_CPU_THREADS = int(
             os.getenv("R2T2_CPU_THREADS", str(self.R2T2_CPU_THREADS))
         )
         if self.R2T2_CPU_THREADS < 1:
             raise ValueError("R2T2_CPU_THREADS must be greater than zero")
+
+        self.SEGMENTATION_MODE = os.getenv(
+            "SEGMENTATION_MODE", self.SEGMENTATION_MODE
+        ).strip().lower()
+        if self.SEGMENTATION_MODE not in {"auto", "nemotron"}:
+            raise ValueError("SEGMENTATION_MODE must be auto or nemotron")
+
+        default_offline_files = (
+            1 if self.DEVICE == "cpu" else (2 if self.DEVICE == "npu:0" else 4)
+        )
+        self.MAX_OFFLINE_CONCURRENCY = int(
+            os.getenv("MAX_OFFLINE_CONCURRENCY", str(default_offline_files))
+        )
+        if self.MAX_OFFLINE_CONCURRENCY < 1:
+            raise ValueError("MAX_OFFLINE_CONCURRENCY must be greater than zero")
+
+        default_r2t2_conc = (
+            1 if self.DEVICE == "cpu" else (16 if self.DEVICE == "npu:0" else 32)
+        )
+        self.R2T2_OFFLINE_CONCURRENCY = int(
+            os.getenv("R2T2_OFFLINE_CONCURRENCY", str(default_r2t2_conc))
+        )
+        if self.R2T2_OFFLINE_CONCURRENCY < 1:
+            raise ValueError("R2T2_OFFLINE_CONCURRENCY must be greater than zero")
 
         self.NEMOTRON_MODEL_PATH = os.path.expanduser(
             os.getenv("NEMOTRON_MODEL_PATH", self.NEMOTRON_MODEL_PATH)
@@ -118,6 +151,16 @@ class Settings:
         ):
             raise ValueError(
                 f"MAX_SEGMENT_SEC must be greater than zero and at most {OFFLINE_MAX_SECONDS}"
+            )
+        self.TARGET_SEGMENT_SEC = float(
+            os.getenv("TARGET_SEGMENT_SEC", str(self.TARGET_SEGMENT_SEC))
+        )
+        if (
+            not math.isfinite(self.TARGET_SEGMENT_SEC)
+            or not 0 < self.TARGET_SEGMENT_SEC <= OFFLINE_MAX_SECONDS
+        ):
+            raise ValueError(
+                f"TARGET_SEGMENT_SEC must be greater than zero and at most {OFFLINE_MAX_SECONDS}"
             )
 
     def _parse_size(self, size_str: str) -> int:

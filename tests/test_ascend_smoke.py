@@ -30,6 +30,9 @@ def test_ascend_environments_and_device_validation():
         engine, api = services()
     assert config.ALIGNMENT_MODE == "uniform"
     assert config.SPEAKER_DIARIZATION_DEVICE == "cpu"
+    assert config.SEGMENTATION_MODE == "auto"
+    assert config.R2T2_OFFLINE_CONCURRENCY == 16
+    assert config.MAX_OFFLINE_CONCURRENCY == 2
     assert engine.command[0] == "/npu/python"
     assert api.command[0] == "/cpu/python"
     assert "ascend_model" in engine.env["VLLM_PLUGINS"].split(",")
@@ -74,8 +77,11 @@ def test_npu_engine_uses_bf16_eager_and_priority():
     assert options["dtype"] == "bfloat16"
     assert options["enforce_eager"] is True
     assert options["max_model_len"] == 16384
+    assert options["max_num_batched_tokens"] == 8192
+    assert options["enable_prefix_caching"] is False
     assert options["scheduling_policy"] == "priority"
     assert model.chunk_samples == 10240
+    assert model.offline_final_sampling["max_tokens"] == 128
 
 
 @pytest.mark.parametrize("labels", [False, True])
